@@ -432,8 +432,10 @@ async def _try_fallback_extract(
     """Retry a genuine whole-batch failure through the configured secondary.
 
     Rows are associated only by exact URL, including duplicate occurrences. Policy
-    refusals are retained and excluded from every later provider.
+    refusals and origin HTTP answers are retained and excluded from later providers.
     """
+    from plugins.web._common import is_origin_http_error
+
     provider = _get_secondary_provider(primary_name, "extract")
     if provider is None:
         return None, ""
@@ -470,9 +472,9 @@ async def _try_fallback_extract(
 
     merged = list(ordered)
     for index, row in mapped.items():
-        if _policy_blocked_result(row) or not row.get("error"):
+        if _policy_blocked_result(row) or is_origin_http_error(row.get("error")) or not row.get("error"):
             merged[index] = row
-    if any(_policy_blocked_result(row) or not row.get("error") for row in mapped.values()):
+    if any(_policy_blocked_result(row) or is_origin_http_error(row.get("error")) or not row.get("error") for row in mapped.values()):
         return merged, ""
 
     fallback_error = next(
@@ -483,22 +485,25 @@ async def _try_fallback_extract(
 
 
 def _fallback_extract_needs_rescue(urls: list, results: list) -> bool:
-    """Continue after fallback only when every non-policy row still failed."""
+    """Continue only for backend failures, excluding terminal origin/policy rows."""
+    from plugins.web._common import is_origin_http_error
+
     ordered = _ordered_extract_batch(urls, results)
     if ordered is None:
         return False
-    rescueable = [row for row in ordered if not _policy_blocked_result(row)]
+    rescueable = [row for row in ordered if not _policy_blocked_result(row) and not is_origin_http_error(row.get("error"))]
     return bool(rescueable) and all(row.get("error") for row in rescueable)
 
 
 def _rescue_extract(provider_name: str, urls: list, results: list) -> list:
     """Keyless rescue with exact URL mapping and policy-preserving positional merge."""
+    from plugins.web._common import is_origin_http_error
     from plugins.web.keyless_mcp import extract_with_failover
 
     ordered = _normalize_extract_batch(urls, results)
     rescue_indices = [
         i for i, row in enumerate(ordered)
-        if row.get("error") and not _policy_blocked_result(row)
+        if row.get("error") and not _policy_blocked_result(row) and not is_origin_http_error(row.get("error"))
     ]
     if not rescue_indices:
         return ordered
@@ -541,6 +546,7 @@ def _merge_in_order(
 
 async def _call_rescue_extract(provider_name: str, urls: list, results: list) -> list:
     """Keep the synchronous one-shot rescue off-loop and inside the same positive cap."""
+    from plugins.web._common import is_origin_http_error
     from tools.web_tools_extract import _extract_timeout_seconds
 
     timeout = _extract_timeout_seconds()
@@ -552,7 +558,7 @@ async def _call_rescue_extract(provider_name: str, urls: list, results: list) ->
         message = f"Extract timed out after {timeout:g}s via {provider_name} keyless rescue"
         # Keep successes/policy refusals and request identity; only rescue-eligible failures change.
         return [
-            {**row, "error": message} if row.get("error") and not _policy_blocked_result(row) else row
+            {**row, "error": message} if row.get("error") and not _policy_blocked_result(row) and not is_origin_http_error(row.get("error")) else row
             for row in _normalize_extract_batch(urls, results)
         ]
 

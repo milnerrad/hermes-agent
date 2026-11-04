@@ -294,3 +294,143 @@ async def test_public_tool_does_not_retry_origin_answers(dispatch, monkeypatch, 
     assert [r['error'] for r in result['results']] == errors
     secondary.extract.assert_not_awaited()
     rescue.assert_not_called()
+    dispatch.put.assert_not_called()
+
+
+@pytest.fixture
+def secondary_origin_case(dispatch, monkeypatch):
+    """Mock provider boundaries only; exercise the real public-tool dispatch/merge."""
+    def setup(urls, rows, primary_exception, rescue_enabled):
+        primary = SimpleNamespace(name='primary', extract=AsyncMock(
+            side_effect=RuntimeError('primary outage') if primary_exception else None,
+            return_value=[{'url': u, 'error': 'primary outage'} for u in urls],
+        ))
+        secondary = SimpleNamespace(name='secondary', extract=AsyncMock(return_value=rows))
+        monkeypatch.setattr(wt, '_get_secondary_provider', lambda *a: secondary)
+        monkeypatch.setattr(wte, '_rescue_eligible', lambda p: rescue_enabled)
+        rescue = Mock(side_effect=lambda name, requested: [
+            {'url': u, 'content': 'rescued backend'} for u in requested
+        ])
+        monkeypatch.setattr('plugins.web.keyless_mcp.extract_with_failover', rescue)
+        return primary, secondary, rescue
+    return setup
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('status', [403, 404, 429])
+@pytest.mark.parametrize('primary_exception', [False, True], ids=['outage-row', 'exception'])
+@pytest.mark.parametrize('rescue_enabled', [False, True], ids=['rescue-off', 'rescue-on'])
+async def test_secondary_origin_is_terminal_and_uncached(
+    dispatch, secondary_origin_case, status, primary_exception, rescue_enabled,
+):
+    error = f'HTTP {status} from origin: terminal answer'
+    primary, secondary, rescue = secondary_origin_case(
+        [URL], [{'url': URL, 'error': error}], primary_exception, rescue_enabled,
+    )
+    for _ in range(2):
+        result = await dispatch.run(primary)
+        assert 'results' in result, result
+        assert result['results'][0]['error'] == error
+        assert result['results'][0]['url'] == URL
+        assert not result['results'][0]['content']
+    assert primary.extract.await_count == secondary.extract.await_count == 2
+    rescue.assert_not_called()
+    dispatch.put.assert_not_called()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('status', [403, 404, 429])
+@pytest.mark.parametrize('primary_exception', [False, True], ids=['outage-row', 'exception'])
+@pytest.mark.parametrize('rescue_enabled', [False, True], ids=['rescue-off', 'rescue-on'])
+@pytest.mark.parametrize('other_succeeds', [False, True], ids=['origin-backend', 'origin-success'])
+async def test_secondary_origin_mixed_batch_retains_whole_batch_rules(
+    dispatch, secondary_origin_case, status, primary_exception, rescue_enabled, other_succeeds,
+):
+    other = URL + '/'
+    error = f'HTTP {status} from origin: terminal answer'
+    # Reordered response and near-equal URLs must not be merged positionally.
+    rows = [
+        {'url': other, **({'content': 'secondary success'} if other_succeeds else {'error': 'secondary outage'})},
+        {'url': URL, 'error': error},
+    ]
+    primary, secondary, rescue = secondary_origin_case(
+        [URL, other], rows, primary_exception, rescue_enabled,
+    )
+    result = await dispatch.run(primary, [URL, other])
+    assert 'results' in result, result
+    first, second = result['results']
+    assert first['url'] == URL and first['error'] == error and not first['content']
+    assert second['url'] == other
+    if other_succeeds:
+        assert second['content'] == 'secondary success'
+        rescue.assert_not_called()
+    elif rescue_enabled:
+        assert second['content'] == 'rescued backend'
+        rescue.assert_called_once_with('primary', [other])
+    else:
+        assert second['error'] == 'primary outage'
+        rescue.assert_not_called()
+    secondary.extract.assert_awaited_once_with([URL, other], format=None)
+    dispatch.put.assert_not_called()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('primary_exception', [False, True], ids=['outage-row', 'exception'])
+@pytest.mark.parametrize('rescue_enabled', [False, True], ids=['rescue-off', 'rescue-on'])
+async def test_secondary_origin_duplicate_occurrences_use_exact_source_url(
+    dispatch, secondary_origin_case, primary_exception, rescue_enabled,
+):
+    other = URL + '/'
+    target = 'https://example.com/final'
+    error = 'HTTP 403 from origin: first duplicate answered'
+    rows = [
+        {'url': URL, 'error': 'HTTP 429 from origin: distinct URL answered', 'metadata': {'sourceURL': other}},
+        {'url': target, 'error': error, 'metadata': {'sourceURL': URL}},
+        {'url': URL, 'error': 'secondary outage'},
+        {'url': URL, 'content': 'excess duplicate must be ignored'},
+        {'url': URL + '?unknown', 'content': 'unknown must be ignored'},
+    ]
+    primary, secondary, rescue = secondary_origin_case(
+        [URL, other, URL], rows, primary_exception, rescue_enabled,
+    )
+    result = await dispatch.run(primary, [URL, other, URL])
+    assert 'results' in result, result
+    first, second, third = result['results']
+    assert first['url'] == target and first['error'] == error
+    assert second['url'] == URL and second['error'] == 'HTTP 429 from origin: distinct URL answered'
+    assert not first['content'] and not second['content']
+    assert third['url'] == URL
+    if rescue_enabled:
+        assert third['content'] == 'rescued backend'
+        rescue.assert_called_once_with('primary', [URL])
+    else:
+        assert third['error'] == 'primary outage'
+        rescue.assert_not_called()
+    secondary.extract.assert_awaited_once_with([URL, other, URL], format=None)
+    dispatch.put.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_secondary_origin_survives_distinct_backend_rescue_timeout(
+    dispatch, secondary_origin_case, monkeypatch,
+):
+    other = URL + '/'
+    error = 'HTTP 404 from origin: terminal answer'
+    primary, _, _ = secondary_origin_case(
+        [URL, other], [{'url': URL, 'error': error}, {'url': other, 'error': 'outage'}], False, True,
+    )
+    release = threading.Event()
+    rescue_calls = []
+    def slow_rescue(name, urls):
+        rescue_calls.append(list(urls))
+        release.wait(.6)
+        return []
+    monkeypatch.setattr('plugins.web.keyless_mcp.extract_with_failover', slow_rescue)
+    try:
+        result = await dispatch.run(primary, [URL, other])
+    finally:
+        release.set()
+    assert rescue_calls == [[other]], 'origin occurrence must not reach rescue'
+    assert result['results'][0]['error'] == error
+    assert 'timed out' in result['results'][1]['error'].lower()
+    dispatch.put.assert_not_called()
