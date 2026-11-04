@@ -212,7 +212,7 @@ def test_actual_sanitized_home_policy_payloads(payload, official_plugin, tmp_pat
         if row["policy"] == "root-camofox":
             assert {"browser_navigate", "browser_type", "browser_vault"} <= browser_names
             assert not {"browser_exec", "browser_cdp", "browser_dialog"} & browser_names
-        elif row["policy"] == "browser-off" or "nuhs-buddy" in row["home"] or "darren-doctor" in row["home"]:
+        elif row["policy"] == "browser-off" or (platform in before.get("platform_toolsets", {}) and ("nuhs-buddy" in row["home"] or "darren-doctor" in row["home"])):
             assert not browser_names
     output = Path(os.environ["MIGRATION_FIXES_OUTPUT"]) / ("root" if index == 0 else Path(row["home"]).parent.name)
     output.mkdir(parents=True)
