@@ -1,9 +1,7 @@
 """Source-bound staged transforms; official plugin integration without browser requests."""
 import importlib.util
-import json
 import os
 from pathlib import Path
-from copy import deepcopy
 from contextlib import nullcontext
 
 import pytest
@@ -107,6 +105,12 @@ def test_effective_model_browser_surface(payload, official_plugin, tmp_path, pla
     after = migrated_config(before, tmp_path)
     result = payload.propose(before, after, "browser-off" if case == "off" else "root-camofox")
     assert payload.propose(before, result, "browser-off" if case == "off" else "root-camofox") == result
+    import yaml
+    from hermes_cli.left_core_migration import _record_migration, LEFT_CORE
+    converted_path = tmp_path / "conversion/config.yaml"
+    converted_path.write_text(yaml.safe_dump(result))
+    _record_migration(converted_path.parent, next(row for row in LEFT_CORE if row.plugin == "camofox"))
+    assert yaml.safe_load(converted_path.read_text()) == result
     disabled = result.get("agent", {}).get("disabled_toolsets", [])
     if case == "disabled-camofox":
         disabled = disabled + ["camofox"]
@@ -141,7 +145,7 @@ def test_effective_model_browser_surface(payload, official_plugin, tmp_path, pla
             for name in nav:
                 schema = next(entry.schema for entry in registry._snapshot_entries() if entry.name == name)
                 parameters = schema.get("parameters", {})
-                arguments = {key: {"integer": 1, "number": 1, "boolean": True, "array": [], "object": {}}.get(parameters.get("properties", {}).get(key, {}).get("type"), "synthetic") for key in parameters.get("required", [])}
+                arguments = {key: {"integer": 1, "number": 1, "boolean": True, "array": [], "object": {}}.get(parameters.get("properties", {}).get(key, {}).get("type"), parameters.get("properties", {}).get(key, {}).get("enum", ["synthetic"])[0]) for key in parameters.get("required", [])}
                 error, target = _dispatch_bridge_tool("tool_call", {"name": name, "arguments": arguments}, enabled, disabled)
                 assert (target is not None and target[0] == name and error is None) == (name in names)
         if delegated:
