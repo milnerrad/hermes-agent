@@ -345,6 +345,9 @@ async def execute_admission(authority, ref, row):
                     event.text = '\n'.join(part['text'] for part in prepared['content'] if part.get('type') == 'text')
                 event.allow_gateway_control = False
                 event.internal = True  # trust comes from the private binding and preclaim, never client JSON
+            # The executing transport owns extraction policy even if reconnect removes it
+            # while inference runs. Never discard a settled no-waiter reply for that reason.
+            executing_adapter = authority.runner._adapter_for_source(event.source) if not is_api else None
             response = await authority.runner._handle_message(event)
             result = captured.get('terminal_result', captured.get('result'))
             if result is None:
@@ -365,13 +368,21 @@ async def execute_admission(authority, ref, row):
                 'result': result, 'usage': captured.get('usage', {}),
                 **({'session_usage': captured['session_usage']} if 'session_usage' in captured else {})}
             if not is_api and response:
-                adapter = authority.runner._adapter_for_source(event.source)
+                current_adapter = authority.runner._adapter_for_source(event.source)
+                native_reply = 'native_text_v1' in row['payload']
+                adapter = ((executing_adapter or current_adapter) if native_reply
+                           else (current_adapter or executing_adapter))
+                # Keep the executing adapter's extraction policy and the recovery decision across
+                # settlement. A reconnect before delivery must not turn a retained native reply
+                # back into an ordinary send that skips current authorization and durable media.
+                # None leaves native-envelope-free callers on their existing delivery path.
+                handoff = current_adapter is not adapter if native_reply else None
                 if adapter is not None:
                     # A recovered turn with no live delivery waiter: the drain sends this only after
                     # it commits the terminal outcome (deliver_settled), so a failed settlement never
                     # leaves an externally answered admission started -> unknown. A live waiter
                     # sends its own; the record only outlives a settlement fenced unknown.
-                    delivery = (adapter, event, live.route, response, home)
+                    delivery = (adapter, event, live.route, response, home, handoff)
                     if native:
                         waiter_replies(authority)[row['admission_id']] = delivery
                     else:
@@ -460,11 +471,18 @@ async def deliver_settled(authority, admission_id):
         # Settled with nothing (left) to send: its reply streamed, or it had none.
         await close_producer_turn(authority, admission_id, ProcessingOutcome.SUCCESS)
         return
-    adapter, event, session_key, response, home = delivery
+    adapter, event, session_key, response, home, *transport_hint = delivery
+    handoff = transport_hint[0] if transport_hint else None
     delivered = False
     try:
         with await _execution_scope(authority, home):
-            delivered = await deliver_response(adapter, event, session_key, response)
+            current_adapter = authority.runner._adapter_for_source(event.source)
+            if (current_adapter is None or handoff
+                    or (handoff is False and current_adapter is not adapter)):
+                from gateway.session_deferred_delivery import record_deferred_reply
+                await record_deferred_reply(authority, admission_id, adapter, event, session_key, response)
+            else:
+                delivered = await deliver_response(adapter, event, session_key, response)
     except Exception:
         logger.exception('Delivery of settled admission %s failed', admission_id)
     finally:

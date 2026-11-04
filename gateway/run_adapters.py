@@ -897,6 +897,11 @@ class GatewayAdapterLifecycleMixin(GatewaySecondaryReconnectMixin):
             ))
             task.add_done_callback(self._late_failure_callback("planned-restart notification replay failed"))
 
+    def _wake_transport_paused_sessions(self, adapter) -> None:
+        from gateway.session_authorities import serving_authorities
+        for authority in serving_authorities(self):
+            authority.transport_recovered(adapter)
+
     async def _install_reconnected_adapter(self, platform, adapter) -> None:
         """Publish a freshly reconnected primary adapter and replay what it missed while down."""
         self._publish_primary_adapter(platform, adapter)
@@ -916,6 +921,7 @@ class GatewayAdapterLifecycleMixin(GatewaySecondaryReconnectMixin):
         else:
             logger.info("✓ %s reconnected successfully", platform.value)
         self._schedule_planned_restart_replay()
+        self._wake_transport_paused_sessions(adapter)
         # Responses rejected while down are owned by this live process (startup recovery cannot claim them).
         with _log_suppressed(
             logging.DEBUG, "failed-obligation redelivery after %s reconnect failed",

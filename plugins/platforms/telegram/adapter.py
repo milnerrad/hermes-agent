@@ -1721,11 +1721,41 @@ class TelegramAdapter(TelegramHeldInboundMixin, TelegramTopicRoutingMixin, BaseP
         # First proof getUpdates is flowing for this generation: flip a
         # published "retrying" (degraded connect, reconnect stamp, or the
         # mid-session recovery below) back to "connected" (#101391).
-        if self._send_path_degraded and getattr(self, "_running", False) and not self.has_fatal_error:
+        was_send_path_degraded = self._send_path_degraded
+        if was_send_path_degraded and getattr(self, "_running", False) and not self.has_fatal_error:
             self._write_runtime_status_safe(
                 "connected", platform_state="connected", error_code=None, error_message=None,
             )
         self._send_path_degraded = False
+        if was_send_path_degraded and getattr(self, "_running", False) and not self.has_fatal_error:
+            # In-place recovery never reaches the runner's replacement-adapter replay seam.
+            # Reuse its profile-scoped atomic ledger sweep, owned by its shutdown lifecycle.
+            runner = getattr(self, "gateway_runner", None)
+            redeliver = getattr(runner, "_redeliver_failed_obligations_for_platform", None)
+            retain = getattr(runner, "_retain_background_task", None)
+            if callable(redeliver) and callable(retain):
+                profile = getattr(self, "_owner_profile", None)
+
+                async def _replay_after_health() -> None:
+                    # A queued health edge cannot outlive its polling generation/adapter.
+                    if (self._teardown_started or not self._polling_progress_accepting
+                            or generation != self._polling_generation or self.send_path_degraded
+                            or not self._running or self.has_fatal_error):
+                        return
+                    resolve = getattr(runner, "_authorization_adapter", None)
+                    if callable(resolve) and resolve(Platform.TELEGRAM, profile) is not self:
+                        return
+                    try:
+                        wake = getattr(runner, "_wake_transport_paused_sessions", None)
+                        if callable(wake):
+                            wake(self)
+                        await redeliver(Platform.TELEGRAM, profile=profile)
+                    except Exception as error:
+                        # Transport exception text can contain tokens or reply content.
+                        logger.warning("Telegram delivery replay after polling recovery failed (%s)",
+                                       type(error).__name__)
+
+                retain(asyncio.create_task(_replay_after_health()))
         return True
 
     def _observe_polling_request_result(self, request, generation, result):
@@ -2018,8 +2048,38 @@ class TelegramAdapter(TelegramHeldInboundMixin, TelegramTopicRoutingMixin, BaseP
         hangs wait_for. On timeout the Updater's lifecycle lock may still be held, so rebuild the adapter instead."""
         try:
             if app and app.updater and app.updater.running:
+                updater = app.updater
+
+                async def _stop_for_recovery() -> None:
+                    # PTB 22.x ends stop() with an extra getUpdates(timeout=0) receipt.
+                    # Only network recovery may omit that request on the suspect pool.
+                    # The next poll retains the offset; a crash before acknowledgement
+                    # can replay updates, so existing update-admission dedup remains vital.
+                    # Match the known private callback; drift falls back to bounded stop.
+                    attr = "_Updater__polling_cleanup_cb"
+                    cleanup = getattr(updater, attr, None)
+                    skip_receipt = (
+                        what == "network-recovery"
+                        and getattr(cleanup, "__module__", None) == "telegram.ext._updater"
+                        and getattr(cleanup, "__name__", None) == "_get_updates_cleanup"
+                    )
+
+                    async def _skip_receipt() -> None:
+                        pass
+
+                    if skip_receipt:
+                        setattr(updater, attr, _skip_receipt)
+                    try:
+                        await updater.stop()
+                    finally:
+                        # Restore an unconsumed callback on failure/cancellation, not a
+                        # successor installed by PTB. Keep this inside the bounded task:
+                        # the deadline can abandon stop() before it actually unwinds.
+                        if skip_receipt and getattr(updater, attr, None) is _skip_receipt:
+                            setattr(updater, attr, cleanup)
+
                 try:
-                    await _await_with_thread_deadline(app.updater.stop(), timeout=_UPDATER_STOP_TIMEOUT)
+                    await _await_with_thread_deadline(_stop_for_recovery(), timeout=_UPDATER_STOP_TIMEOUT)
                 except TimeoutError:
                     message = (
                         f"Telegram updater.stop() did not finish before the {what} deadline; "

@@ -348,7 +348,15 @@ class GatewayStartupMixin:
                 sendable.append(row)
                 continue
             try:
-                await self.async_session_store.clear_resume_pending(session_key)
+                from gateway.session_deferred_delivery import deferred_payload, deferred_target_session_id
+                deferred = deferred_payload(row)
+                if deferred is not None:
+                    expected = deferred_target_session_id(self, row, deferred)
+                    if expected is None:
+                        continue  # never clear the new route owner's resume flag for an old typed reply
+                    await self.async_session_store.clear_resume_pending(session_key, expected_session_id=expected)
+                else:
+                    await self.async_session_store.clear_resume_pending(session_key)
             except Exception:
                 logger.debug("clear_resume_pending failed for %s", session_key, exc_info=True)
                 if require_success:
@@ -490,7 +498,12 @@ class GatewayStartupMixin:
                 content = row.get("marker", RECOVERED_MARKER) + content
             metadata = {"thread_id": row["thread_id"]} if row.get("thread_id") else None
             try:
-                result = await adapter.send(chat_id=row["chat_id"], content=content, metadata=metadata)
+                from gateway.session_deferred_delivery import deferred_payload, send_deferred_reply
+                deferred = deferred_payload(row)
+                if deferred is None:
+                    result = await adapter.send(chat_id=row["chat_id"], content=content, metadata=metadata)
+                else:
+                    result = await send_deferred_reply(self, row, deferred, adapter)
             except Exception as send_err:
                 logger.warning("obligation %s: redelivery send raised: %s", row["obligation_id"], send_err)
                 result = None

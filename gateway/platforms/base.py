@@ -4183,8 +4183,9 @@ class BasePlatformAdapter(ABC):
         self, obligation_id: str, result: Any, event: MessageEvent,
         delivery_adapter: "BasePlatformAdapter") -> None:
         """Mark the ledger row delivered/failed (best-effort). On ``send_path_degraded`` with a
-        replacement adapter live, trigger another redelivery sweep (the watcher's may have run
-        before this failure landed; atomic claiming keeps it idempotent). On any other rejection arm
+        replacement adapter or confirmed same-adapter Telegram recovery, trigger another sweep
+        (the health sweep may have beaten this failure; atomic claiming keeps it idempotent).
+        On any other rejection arm
         the runner's timed redelivery, so the reply goes out once the flood penalty or the retry
         backoff has passed instead of waiting for the next restart (#91653)."""
         try:
@@ -4199,7 +4200,21 @@ class BasePlatformAdapter(ABC):
                 redeliver = getattr(
                     self.gateway_runner, "_redeliver_failed_obligations_for_platform", None)
                 live = self._final_delivery_adapter(event.source)
-                if live is not delivery_adapter and callable(redeliver):
+                # The health-edge sweep can beat the threaded mark_failed commit. Only
+                # Telegram's current, accepted getUpdates progress proves same-adapter
+                # recovery; the base default send_path_degraded=False is not such proof.
+                progress = getattr(live, "_polling_progress_event", None)
+                same_healthy_telegram = (
+                    live is delivery_adapter
+                    and live.platform == Platform.TELEGRAM
+                    and getattr(live, "_running", False)
+                    and not getattr(live, "_teardown_started", False)
+                    and getattr(live, "_polling_progress_accepting", False)
+                    and not live.has_fatal_error
+                    and not live.send_path_degraded
+                    and isinstance(progress, asyncio.Event) and progress.is_set()
+                )
+                if callable(redeliver) and (live is not delivery_adapter or same_healthy_telegram):
                     await redeliver(event.source.platform,
                                     profile=getattr(delivery_adapter, "_owner_profile", None))
             elif classify_dead_error(error) is None:  # a dead chat is never retried: no timer to wake

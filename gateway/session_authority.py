@@ -61,6 +61,9 @@ class LiveSession:
     # Set by ``_schedule`` while a drain is alive. The claim commits off-loop, so input admitted
     # after its transaction read the FIFO would otherwise be stranded by a drain that exits idle.
     rescan: bool = False
+    # Only an absent transport preflight earns reconnect wakeup, not arbitrary not_found.
+    transport_waiting: bool = False
+    transport_revision: int = 0
     # admission id -> its started claim, from the moment the settlement worker starts the terminal
     # write until the completion frame is published. The write runs outside ``event_stream.lock``
     # (a contended SQLite writer must not stall loop-side lock takers); readers holding that lock
@@ -491,6 +494,20 @@ class SessionAuthority:
             from gateway.session_runtime_workers import persist_work_count
             live.task.add_done_callback(lambda task: persist_work_count(self, task))
 
+    def transport_recovered(self, adapter):
+        """An event edge, not a retry loop. The normal FIFO claim reauthorizes its head."""
+        if self.retiring or self.runner._draining:
+            return
+        for sid, live in list(self.sessions.items()):
+            if self.runner._adapter_for_source(live.source) is not adapter:
+                continue
+            # Also stamp an in-flight preflight: it may report its earlier absence AFTER
+            # reconnect's sweep. _claim_with_retry consumes that edge once, without a timer.
+            live.transport_revision += 1
+            if live.transport_waiting:
+                live.transport_waiting = False
+                self._schedule(SessionRef(self.profile_id, sid))
+
     def wake_after_worker(self, session_id):
         """A worker execution on ``session_id`` (a logical owner or its compression continuation)
         ended: a drain that parked behind it re-runs. A no-op while a drain is running."""
@@ -506,6 +523,7 @@ class SessionAuthority:
         ``session_busy`` is transient (a registered worker finishes and wakes the FIFO), so only
         the messaging delivery waiters are released for it; an API/webhook/Bot observer keeps
         waiting for the answer instead of reporting accepted work as a conflict."""
+        self.sessions[ref.session_id].transport_waiting = False
         for row in list_session_admissions(self.db, session_id=ref.session_id):
             admission_id = row['admission_id']
             if reason == 'session_busy' and admission_id not in self.native_waiters:
@@ -1117,8 +1135,15 @@ class SessionAuthority:
                     await tracked_write(self, partial(reopen_local_session, self, ref))
             if first is not None and 'native_text_v1' in first['payload']:
                 from gateway.session_envelope import check_native_route
+                entry = self.runner.session_store.lookup_by_session_key(live.route)
+                if entry is None or entry.suspended:
+                    raise RuntimeStoreError('not_found', field='route')
+                adapter = self.runner._adapter_for_source(live.source)
+                if adapter is None:
+                    raise RuntimeStoreError('not_found', field='adapter')
                 await check_native_route(self.runner, first['payload'], self.physical_target(ref), live.source,
-                                   self.runner._adapter_for_source(live.source))
+                                         adapter)
+                live.transport_waiting = False
                 # Cancellation may advance FIFO while the connector is awaited.
                 # Never let the successor inherit this row's fresh verdict.
                 current = get_session_admission(self.db, admission_id=first['admission_id'])
@@ -1216,6 +1241,7 @@ class SessionAuthority:
                     await self._refuse_head(ref, *refusing)
                     refusing = None
                 try:
+                    transport_revision = live.transport_revision
                     row, first = await self._claim_next(ref, live)
                 except RuntimeStoreError as exc:
                     if exc.reason == 'unknown_execution':
@@ -1241,7 +1267,12 @@ class SessionAuthority:
                                 continue
                     import logging
                     logging.getLogger(__name__).warning('Session %s paused: %s', ref.session_id, exc.reason)
+                    unavailable = exc.reason == 'not_found' and exc.field == 'adapter'
+                    if (unavailable and live.transport_revision != transport_revision
+                            and self.runner._adapter_for_source(live.source) is not None):
+                        continue  # reconnect raced preflight: revalidate, never bypass
                     self._pause(ref, exc.reason)
+                    live.transport_waiting = unavailable
                     return None
             except (OSError, sqlite3.OperationalError) as exc:
                 # A writer held past its patience or a full disk is transient, and every _schedule

@@ -271,9 +271,11 @@ class SessionLifecycleMixin:
             entry.last_resume_marked_at = _now()
         return self._update_entry(session_key, _apply)
 
-    def clear_resume_pending(self, session_key: str) -> bool:
-        """Clear the resume-pending flag after a successful resumed turn; True if cleared."""
+    def clear_resume_pending(self, session_key: str, *, expected_session_id: Optional[str] = None) -> bool:
+        """Clear a resumed turn's flag. An optional owner fence is checked under the routing lock."""
         def _apply(entry: SessionEntry):
+            if expected_session_id is not None and (entry.session_id != expected_session_id or entry.suspended):
+                raise RuntimeError('session route changed before resume clear')
             if not entry.resume_pending:
                 return False
             entry.resume_pending = False
