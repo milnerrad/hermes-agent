@@ -189,3 +189,34 @@ def test_official_backend_refuses_foreign_home_and_plugin_host(official_plugin, 
     remote = RemotePluginContext(None, "camofox", {"manifest": {"name": "camofox"}})
     with pytest.raises(PluginHostUnsupported):
         remote.register_browser_page_backend(make_page_backend())
+
+
+@pytest.mark.parametrize("index", range(6))
+def test_actual_sanitized_home_policy_payloads(payload, official_plugin, tmp_path, index):
+    import difflib
+    import json
+    import yaml
+    from hermes_cli.tools_config import _get_platform_tools
+    from model_tools import get_tool_definitions
+    rows = json.loads((Path(os.environ["MIGRATION_FIXES_INPUTS"]) / "sanitized-homes.json").read_text())
+    row = rows[index]
+    before = row["sanitized"]
+    after = migrated_config(before, tmp_path)
+    result = payload.propose(before, after, row["policy"])
+    assert payload.propose(before, result, row["policy"]) == result
+    for platform in ("cli", "telegram", "discord"):
+        enabled = sorted(_get_platform_tools(result, platform, include_default_mcp_servers=False))
+        disabled = result.get("agent", {}).get("disabled_toolsets", [])
+        definitions = get_tool_definitions(enabled, disabled, quiet_mode=True, skip_tool_search_assembly=True)
+        browser_names = {d["function"]["name"] for d in definitions if d["function"]["name"].startswith("browser_")}
+        if row["policy"] == "root-camofox":
+            assert {"browser_navigate", "browser_type", "browser_vault"} <= browser_names
+            assert not {"browser_exec", "browser_cdp", "browser_dialog"} & browser_names
+        elif row["policy"] == "browser-off" or "nuhs-buddy" in row["home"] or "darren-doctor" in row["home"]:
+            assert not browser_names
+    output = Path(os.environ["MIGRATION_FIXES_OUTPUT"]) / ("root" if index == 0 else Path(row["home"]).parent.name)
+    output.mkdir(parents=True)
+    for name, value in (("before", before), ("upstream-scoped", after), ("proposed", result)):
+        (output / (name + ".yaml")).write_text(yaml.safe_dump(value, sort_keys=False))
+    old, new = yaml.safe_dump(after, sort_keys=False), yaml.safe_dump(result, sort_keys=False)
+    (output / "browser-policy.diff").write_text("".join(difflib.unified_diff(old.splitlines(True), new.splitlines(True), fromfile="upstream-scoped.yaml", tofile="proposed.yaml")))
