@@ -111,6 +111,11 @@ TOOLSETS = {
         "click, type, extract, screenshots), raw CDP, dialogs and vault logins",
         [t for t in _HERMES_CORE_TOOLS if t.startswith("browser_")],
     ),
+    # Strict subset for plugin-browser profiles: suppress native control, not the vault.
+    "browser_control": _ts(
+        "Native browser execution, raw CDP and dialogs (without browser_vault)",
+        ["browser_exec", "browser_cdp", "browser_dialog"],
+    ),
     "cronjob": _ts(
         "Cronjob management tool - create, list, update, pause, resume, remove, and "
         "trigger scheduled tasks",
