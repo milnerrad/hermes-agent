@@ -272,7 +272,13 @@ async def test_reconnect_does_not_override_current_route_and_policy_fences(recov
         entry.suspended = False  # arbitrary not_found is not a transport pause earned by this edge
     await install(runner, replacement)
     assert calls == ['head'], f'reconnect bypassed {fence}'
-    assert get_session_admission(owner.db, admission_id=queued.admission_id)['status'] in ('queued', 'unknown')
+    row = get_session_admission(owner.db, admission_id=queued.admission_id)
+    if fence in ('wrong_thread', 'reset'):
+        # v0.22.7 refuses a repeatedly conflicting head so it cannot strand successors.
+        # The safety contract is no unauthorized execution/delivery, not indefinite pausing.
+        assert (row['status'], row['outcome']) == ('terminal', 'cancelled')
+    else:
+        assert row['status'] in ('queued', 'unknown')
     assert replacement.sent == [] and ledger_rows() == []
 
 
