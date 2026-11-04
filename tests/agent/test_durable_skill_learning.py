@@ -107,9 +107,9 @@ def test_memory_only_review_is_byte_unchanged_and_has_no_learning_contract():
     _, prompt = bg.spawn_background_review_thread(
         object.__new__(AIAgent), [], review_memory=True, review_skills=False, task_cfg={},
     )
-    # Explicit non-change boundary pinned to the installed base, not a general prompt snapshot.
+    # Explicit non-change boundary pinned to upstream v0.22.7 b200f5bc, not the older installed base.
     assert hashlib.sha256(prompt.encode()).hexdigest() == (
-        "be9b8293cdbf7614fae2f5e5260f758bbfe837af39b92f60caaf975023f3970f"
+        "b5ceb4e4b14d61e4f27ce084b595813c32ced62cb431bc26067c6ec3096f03a2"
     )
     memory_only = system_prompt._tool_guidance_block(SimpleNamespace(valid_tool_names={"memory"}))
     assert memory_only == pb.build_memory_guidance(skill_manage_available=False)
