@@ -49,7 +49,7 @@ def official_plugin(tmp_path, monkeypatch, payload):
     import yaml
     import sys
     from hermes_cli.plugins import PluginContext, PluginManager, _plugin_home_scope
-    from hermes_cli.plugins_manifest import PluginManifest
+    from hermes_cli.plugins_manifest import parse_manifest_file
     from agent import browser_page_registry
     home = tmp_path / "synthetic-home"
     home.mkdir()
@@ -60,7 +60,7 @@ def official_plugin(tmp_path, monkeypatch, payload):
     monkeypatch.delenv("CAMOFOX_API_KEY", raising=False)
     monkeypatch.delenv("HERMES_PLUGIN_HOST", raising=False)
     path = home / "plugins/camofox"
-    manifest = PluginManifest.from_yaml(path / "plugin.yaml", source="user")
+    manifest = parse_manifest_file(path / "plugin.yaml", path, "user", "")
     manager = PluginManager(scope_key=str(home))
     ctx = PluginContext(manifest, manager)
     name = "_migration_official_camofox"
@@ -70,18 +70,18 @@ def official_plugin(tmp_path, monkeypatch, payload):
     spec.loader.exec_module(module)
     with _plugin_home_scope(home):
         module.register(ctx)
-        assert [p.name for p in browser_page_registry._providers()] == ["camofox"]
+        assert [p.name for p in browser_page_registry.list_providers()] == ["camofox"]
         yield home, module
 
 
 def migrated_config(before, tmp_path):
     import yaml
-    from hermes_cli.left_core_migration import scope_plugin_toolsets
+    from hermes_cli.left_core_migration import _record_migration, LEFT_CORE
     home = tmp_path / "conversion"
     home.mkdir(exist_ok=True)
     path = home / "config.yaml"
     path.write_text(yaml.safe_dump(before))
-    scope_plugin_toolsets("camofox", home=home)
+    _record_migration(home, next(row for row in LEFT_CORE if row.plugin == "camofox"))
     return yaml.safe_load(path.read_text())
 
 
@@ -90,11 +90,11 @@ def migrated_config(before, tmp_path):
 @pytest.mark.parametrize("search", [False, True])
 @pytest.mark.parametrize("case", ["root", "defaults", "explicit-exclusion", "off", "disabled-camofox", "disabled-vault", "disabled-all"])
 def test_effective_model_browser_surface(payload, official_plugin, tmp_path, platform, delegated, search, case):
-    from hermes_cli.tools_config import resolve_platform_toolsets
+    from hermes_cli.tools_config import _get_platform_tools
     from model_tools import get_tool_definitions
     from tools.tool_search import ToolSearchConfig, assemble_tool_defs, resolve_underlying_call
     from tools.registry import registry
-    from agent.delegation_context import override_delegation_context, get_delegation_context
+    from agent.delegation_context import delegated_child_context, is_delegated_child_context
     before = {"platform_toolsets": {"cli": ["file", "browser", "file"], "telegram": ["browser", "terminal"]}}
     if case == "defaults":
         before = {}
@@ -112,8 +112,8 @@ def test_effective_model_browser_surface(payload, official_plugin, tmp_path, pla
         disabled = disabled + ["camofox"]
     if case == "disabled-vault":
         disabled = disabled + ["browser"]
-    enabled = resolve_platform_toolsets(platform, config=result)
-    context = override_delegation_context(task_id="synthetic-child", root_task_id="synthetic-root") if delegated else nullcontext()
+    enabled = sorted(_get_platform_tools(result, platform, include_default_mcp_servers=False))
+    context = delegated_child_context(session_id="synthetic-child") if delegated else nullcontext()
     with context:
         definitions = get_tool_definitions(enabled, disabled, quiet_mode=True, skip_tool_search_assembly=True)
         names = {d["function"]["name"] for d in definitions if d["function"]["name"].startswith("browser_")}
@@ -130,7 +130,7 @@ def test_effective_model_browser_surface(payload, official_plugin, tmp_path, pla
             typed = next(d["function"] for d in definitions if d["function"]["name"] == "browser_type")
             assert "action=list first" in typed["description"]
         browser_definitions = [d for d in definitions if d["function"]["name"] in names]
-        assembled = assemble_tool_defs(browser_definitions, config=ToolSearchConfig(enabled="on" if search else "off", mcp_connections="off", defer_tools=tuple(sorted(nav))))
+        assembled = assemble_tool_defs(browser_definitions, config=ToolSearchConfig.from_raw({"enabled": "on" if search else "off", "defer_tools": sorted(nav)}))
         visible = {d["function"]["name"] for d in assembled.tool_defs}
         if not search:
             assert visible == names
@@ -141,16 +141,16 @@ def test_effective_model_browser_surface(payload, official_plugin, tmp_path, pla
                 target, _, error = resolve_underlying_call(args, session_tool_names=names)
                 assert (target == name and error is None) == (name in names)
         if delegated:
-            assert get_delegation_context().task_id == "synthetic-child"
+            assert is_delegated_child_context()
 
 
 def test_fresh_default_and_supported_no_browser_config(payload):
     from model_tools import _select_tool_names
-    from hermes_cli.tools_config import resolve_platform_toolsets
+    from hermes_cli.tools_config import _get_platform_tools
     assert {"browser_exec", "browser_cdp", "browser_dialog", "browser_vault"} <= _select_tool_names(["browser"], [], True)
     assert payload.propose({}, {}, "unchanged") == {}
     for platform in ("cli", "telegram", "discord"):
-        assert not any(n.startswith("browser_") for n in _select_tool_names(resolve_platform_toolsets(platform, config={"platform_toolsets": {platform: ["file"]}}), [], True))
+        assert not any(n.startswith("browser_") for n in _select_tool_names(sorted(_get_platform_tools({"platform_toolsets": {platform: ["file"]}}, platform, include_default_mcp_servers=False)), [], True))
 
 
 def test_original_plugin_optout_survives_scope_and_payload(payload, tmp_path):
@@ -163,17 +163,21 @@ def test_original_plugin_optout_survives_scope_and_payload(payload, tmp_path):
 
 def test_official_backend_refuses_foreign_home_and_plugin_host(official_plugin, tmp_path, monkeypatch):
     from hermes_cli.plugins import PluginContext, PluginManager, _plugin_home_scope
-    from hermes_cli.plugins_manifest import PluginManifest
+    from hermes_cli.plugins_manifest import parse_manifest_file
     from agent import browser_page_registry
     home, module = official_plugin
     path = home / "plugins/camofox"
-    manifest = PluginManifest.from_yaml(path / "plugin.yaml", source="user")
+    manifest = parse_manifest_file(path / "plugin.yaml", path, "user", "")
     foreign = tmp_path / "foreign"
     foreign.mkdir()
     with _plugin_home_scope(foreign):
-        assert browser_page_registry._providers() == []
-        with pytest.raises(ValueError, match="catalog"):
-            module.register(PluginContext(manifest, PluginManager(scope_key=str(foreign))))
-    monkeypatch.setenv("HERMES_PLUGIN_HOST", "1")
-    with _plugin_home_scope(home), pytest.raises(RuntimeError, match="plugin host"):
-        module.register(PluginContext(manifest, PluginManager(scope_key=str(home))))
+        assert browser_page_registry.list_providers() == []
+        from hermes_cli.plugins_cmd_catalog import browser_page_backend_provenance_error
+        assert browser_page_backend_provenance_error(manifest)
+        from _migration_official_camofox.camofox_vault import make_page_backend
+        assert PluginContext(manifest, PluginManager(scope_key=str(foreign))).register_browser_page_backend(make_page_backend()) is None
+    from hermes_cli.plugin_host_child import RemotePluginContext
+    from hermes_cli.plugin_host_wire import PluginHostUnsupported
+    remote = RemotePluginContext(None, "camofox", {"manifest": {"name": "camofox"}})
+    with pytest.raises(PluginHostUnsupported):
+        remote.register_browser_page_backend(make_page_backend())
