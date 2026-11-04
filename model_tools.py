@@ -484,6 +484,8 @@ _DYNAMIC_SCHEMA_REWRITERS = {
     "discord_admin": _discord_rewriter("get_dynamic_schema_admin"),
     "browser_cdp": _rewrite_browser_cdp,
     "browser_exec": _compose_rewriters(_rewrite_browser_exec, _rewrite_browser_exec_vision, _rewrite_input_tool_for_vault),
+    # Catalog Camofox still exposes browser_type; guard its input schema before tool-search deferral too.
+    "browser_type": _rewrite_input_tool_for_vault,
     "browser_vault": _rewrite_browser_vault,
     "delegate_task": _rewrite_delegate_task,
 }

@@ -3,7 +3,11 @@ from copy import deepcopy
 import pytest
 from model_tools import _apply_dynamic_schemas
 from tools.browser_vault_tool import BROWSER_VAULT_SCHEMA
-from tools.browser_tool import BROWSER_TOOL_SCHEMAS
+import json
+from pathlib import Path
+
+# Exact catalog-pinned plugin schema; removed core browser_tool is not a compatibility source.
+CAMOFOX_TYPE = json.loads((Path(__file__).parents[1] / "fixtures" / "camofox_catalog_browser_type.json").read_text())["schema"]
 from tools.browser_use_cli import BROWSER_EXEC_SCHEMA
 
 
@@ -12,7 +16,7 @@ def definition(schema):
 
 
 def input_schema(name):
-    return BROWSER_EXEC_SCHEMA if name == "browser_exec" else next(s for s in BROWSER_TOOL_SCHEMAS if s["name"] == name)
+    return BROWSER_EXEC_SCHEMA if name == "browser_exec" else CAMOFOX_TYPE
 
 
 @pytest.mark.parametrize("name", ["browser_type", "browser_exec"])
