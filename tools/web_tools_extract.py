@@ -148,6 +148,27 @@ def _extract_timeout_seconds() -> float:
         return _DEFAULT_EXTRACT_TIMEOUT_S
 
 
+async def _call_extract(provider, urls: list[str], format: Optional[str]):
+    """Common bounded transport for primary and configured-secondary extraction.
+
+    Only provider invocation lives here: cache and fallback decisions belong to
+    the caller. A sync provider runs in a thread and cannot pin the event loop.
+    """
+    import inspect
+
+    timeout = _extract_timeout_seconds()
+    if inspect.iscoroutinefunction(provider.extract):
+        coro = provider.extract(urls, format=format)
+    else:
+        coro = asyncio.to_thread(provider.extract, urls, format=format)
+    try:
+        return await asyncio.wait_for(coro, timeout=timeout) if timeout > 0 else await coro
+    except TimeoutError as exc:
+        message = f"Extract timed out after {timeout:g}s via {provider.name}"
+        logger.warning("%s for %d URL(s)", message, len(urls))
+        raise TimeoutError(message) from exc
+
+
 def _backend_failed_whole_batch(results: list[dict]) -> bool:
     from plugins.web._common import is_origin_http_error
     errors = [r.get("error") for r in results]
