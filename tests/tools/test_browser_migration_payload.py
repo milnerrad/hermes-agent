@@ -91,8 +91,8 @@ def migrated_config(before, tmp_path):
 @pytest.mark.parametrize("case", ["root", "defaults", "explicit-exclusion", "off", "disabled-camofox", "disabled-vault", "disabled-all"])
 def test_effective_model_browser_surface(payload, official_plugin, tmp_path, platform, delegated, search, case):
     from hermes_cli.tools_config import _get_platform_tools
-    from model_tools import get_tool_definitions
-    from tools.tool_search import ToolSearchConfig, assemble_tool_defs, resolve_underlying_call
+    from model_tools import get_tool_definitions, _dispatch_bridge_tool
+    from tools.tool_search import ToolSearchConfig, assemble_tool_defs
     from tools.registry import registry
     from agent.delegation_context import delegated_child_context, is_delegated_child_context
     before = {"platform_toolsets": {"cli": ["file", "browser", "file"], "telegram": ["browser", "terminal"]}}
@@ -117,8 +117,10 @@ def test_effective_model_browser_surface(payload, official_plugin, tmp_path, pla
     with context:
         definitions = get_tool_definitions(enabled, disabled, quiet_mode=True, skip_tool_search_assembly=True)
         names = {d["function"]["name"] for d in definitions if d["function"]["name"].startswith("browser_")}
-        nav = {entry.name for entry in registry._snapshot_entries() if entry.toolset == "camofox"}
-        assert len(nav) == 11
+        registered = {entry.name for entry in registry._snapshot_entries() if entry.toolset == "camofox"}
+        assert len(registered) == 11
+        nav = registered - {"browser_import_cookies"}
+        assert len(nav) == 10
         expected = set() if case in {"explicit-exclusion", "off", "disabled-all"} else nav | {"browser_vault"}
         if case == "disabled-camofox":
             expected -= nav
@@ -137,9 +139,11 @@ def test_effective_model_browser_surface(payload, official_plugin, tmp_path, pla
         else:
             assert not visible.intersection({"browser_exec", "browser_cdp", "browser_dialog"})
             for name in nav:
-                args = {"name": name, "arguments": {}}
-                target, _, error = resolve_underlying_call(args, session_tool_names=names)
-                assert (target == name and error is None) == (name in names)
+                schema = next(entry.schema for entry in registry._snapshot_entries() if entry.name == name)
+                parameters = schema.get("parameters", {})
+                arguments = {key: {"integer": 1, "number": 1, "boolean": True, "array": [], "object": {}}.get(parameters.get("properties", {}).get(key, {}).get("type"), "synthetic") for key in parameters.get("required", [])}
+                error, target = _dispatch_bridge_tool("tool_call", {"name": name, "arguments": arguments}, enabled, disabled)
+                assert (target is not None and target[0] == name and error is None) == (name in names)
         if delegated:
             assert is_delegated_child_context()
 
@@ -154,7 +158,7 @@ def test_fresh_default_and_supported_no_browser_config(payload):
 
 
 def test_original_plugin_optout_survives_scope_and_payload(payload, tmp_path):
-    before = {"platform_toolsets": {"cli": ["browser", "file"]}, "_left_core_known_plugins": ["camofox"]}
+    before = {"platform_toolsets": {"cli": ["browser", "file"]}, "known_plugin_toolsets": {"cli": ["camofox"]}, "_left_core_scoped": ["camofox"]}
     after = migrated_config(before, tmp_path)
     result = payload.propose(before, after, "root-camofox")
     assert "camofox" not in result["platform_toolsets"]["cli"]
