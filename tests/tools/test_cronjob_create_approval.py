@@ -261,6 +261,248 @@ def test_approvals_off_or_yolo_still_asks_for_a_new_job(cron_store, monkeypatch,
     assert result["declined"] is True and len(asked) == 1 and not cron_store.load_jobs()
 
 
+_ALL_CARDS = {"create", "outward", "update", "resume"}
+
+
+@pytest.mark.parametrize("rules, asks", [
+    ({}, _ALL_CARDS),
+    ({"cronjob_manage": "allow"}, set()),
+    ({"cronjob_manage(action=create)": "allow"}, {"update", "resume"}),
+    ({"cronjob_manage(action=update)": "allow"}, _ALL_CARDS - {"update"}),
+    ({"cronjob_manage(action=resume)": "allow"}, _ALL_CARDS - {"resume"}),
+    # Written about tools in general, before or without these cards in mind: nobody loses them by it.
+    ({"*": "allow", "cronjob_*": "allow"}, _ALL_CARDS),
+    # The strictest matching rule decides, and a policy that cannot be read allows nothing.
+    ({"cronjob_manage": "allow", "cronjob_manage(deliver=slack:*)": "ask"}, {"outward"}),
+    ({"cronjob_manage(action=create)": "allow", "cronjob_manage(deliver=slack:*)": "ask"},
+     {"outward", "update", "resume"}),
+    ({"cronjob_manage(action=create)": "allow", "cronjob_manage(deliver=slack:*)": "deny"},
+     {"outward", "update", "resume"}),
+    ({"cronjob_manage": "allow", "*": "ask"}, _ALL_CARDS),
+    ({"cronjob_manage": "allow", "cronjob_*(action=resume)": "deny"}, {"resume"}),
+    ({"cronjob_manage": "allow", "send_message": "sometimes"}, _ALL_CARDS),
+])
+def test_only_an_allow_rule_naming_the_tool_turns_its_cards_off(cron_store, monkeypatch, rules, asks):
+    """#176222, #177265: ``approvals.tools`` decides per action, the person hears what a rule saved in one
+    line, and the prompt line never promises a card that will not come."""
+    from agent.system_prompt import _cron_guidance
+    from hermes_constants import get_hermes_home
+    (get_hermes_home() / "config.yaml").write_text(json.dumps({"approvals": {"tools": rules}}), encoding="utf-8")
+    paused, job = _existing_job(cron_store), _existing_job(cron_store)
+    cron_store.pause_job(paused["id"])
+    asked = _asking(monkeypatch, "deny")
+
+    def cards(action, dispatch):
+        before = len(asked)
+        result = dispatch()
+        assert (len(asked) - before, "tell_user" in result) == ((1, False) if action in asks else (0, True)), (action, result)
+        if action not in asks:
+            line = result["tell_user"]
+            assert result["success"] and len(line.splitlines()) == 1 and line in result["message"]
+            if action == "update":
+                assert line == 'Changed "Water" (prompt).'
+            elif action == "resume":
+                assert line == f'Resumed "Water" ({paused["schedule_display"]}).'
+            else:
+                assert line.startswith(f'Scheduled "{result["name"]}"')
+                assert line.endswith(f'Undo: /cron remove {result["job_id"]}')
+
+    cards("create", lambda: _in_turn({**_CREATE, "name": "Proposed"})[0])  # its card comes at the turn's end
+    for action, args in (("outward", {**_CREATE, "name": "Outward", "deliver": "slack:#eng"}),
+                         ("update", {"action": "update", "job_id": job["id"], "prompt": "Drink tea instead."}),
+                         ("resume", {"action": "resume", "job_id": paused["id"]})):
+        cards(action, lambda: json.loads(registry.dispatch("cronjob_manage", args)))
+    saved = {j["name"]: j for j in cron_store.load_jobs()}
+    assert ("Proposed" in saved, "Outward" in saved) == ("create" not in asks, "outward" not in asks)
+    assert (cron_store.get_job(job["id"])["prompt"] == "Drink tea instead.") is ("update" not in asks)
+    assert cron_store.get_job(paused["id"])["enabled"] is ("resume" not in asks)
+    if "Proposed" in saved:  # a rule waives the card, not the read-only toolsets of a job that names none
+        assert "terminal" not in saved["Proposed"]["enabled_toolsets"]
+    agent = SimpleNamespace(platform="cli", valid_tool_names={"cronjob_manage"}, _oneshot_session=False)
+    assert ("card" in _cron_guidance(agent)) is ("create" in asks)
+
+
+@pytest.mark.parametrize("rules, saved", [
+    ({"cronjob_manage": "allow"}, True),
+    ({"cronjob_*": "allow"}, False),
+    ({"cronjob_manage(action=update)": "allow"}, False),
+])
+def test_outward_script_job_needs_operator_consent(cron_store, monkeypatch, rules, saved):
+    """A tool call in an answerable messaging session: capture the card without sending it."""
+    from approval import gate
+    from approval.context import get_current_session_key
+    from hermes_constants import get_hermes_home
+    from tools import calls
+
+    (get_hermes_home() / "config.yaml").write_text(json.dumps({"approvals": {"tools": rules}}), encoding="utf-8")
+    _script()
+    monkeypatch.setenv("HERMES_EXEC_ASK", "1")
+    monkeypatch.setenv("HERMES_SESSION_PLATFORM", "telegram")
+    key = get_current_session_key()
+    cards = []
+
+    def notify(data):
+        cards.append(data)
+        gate.ack_gateway_approval(key, data["request_id"])
+        gate.resolve_gateway_approval(key, "deny", request_id=data["request_id"])
+
+    args = {**_CREATE, "script": "check.py", "enabled_toolsets": ["terminal"], "deliver": "telegram:456"}
+    gate.register_gateway_notify(key, notify)
+    try:
+        result = json.loads(calls.handle_function_call("cronjob_manage", args))
+    finally:
+        gate.unregister_gateway_notify(key)
+    assert len(cards) == (0 if saved else 1), result
+    assert result["success"] is saved and ("tell_user" in result) is saved
+    if not saved:
+        assert result["declined"] and not cron_store.load_jobs()
+        return
+    job = cron_store.get_job(result["job_id"])
+    assert job["script"] == "check.py" and job["enabled_toolsets"] == ["terminal"] and job["deliver"] == "telegram:456"
+    assert result["tell_user"].endswith(f'Undo: /cron remove {job["id"]}')
+
+
+@pytest.mark.parametrize("managed", [False, True], ids=["local", "managed"])
+def test_rule_keeps_unwatched_local_job_refusals(cron_store, monkeypatch, managed):
+    """A relayed local turn is not the viewer's request. Only the owner sees who can answer."""
+    import os
+    import threading
+    from agent import safe_worker_policy
+    from agent.managed_worker import UNWATCHED_WITHDRAW, WorkerControls
+    from approval import context, gate, tool_policy
+    from gateway.config import Platform
+    from gateway.session_ingress import admitted_live, viewer_turn
+    from gateway.session_managed_worker import _prompt_frame
+    from hermes_constants import get_hermes_home
+    from tools import calls
+
+    config = json.dumps({"approvals": {"tools": {"cronjob_manage": "allow"}}})
+    (get_hermes_home() / "config.yaml").write_text(config, encoding="utf-8")
+    monkeypatch.setenv("HERMES_EXEC_ASK", "1")
+    monkeypatch.setenv("HERMES_SESSION_PLATFORM", "local")
+    live = SimpleNamespace(source=SimpleNamespace(platform=Platform.LOCAL), subscribers={},
+                           controls=SimpleNamespace(remote_responders={}, pending={}),
+                           event_stream=SimpleNamespace(lock=threading.Lock()))
+    key, frames = context.get_current_session_key(), []
+    worker = WorkerControls.__new__(WorkerControls)
+    worker.route = key
+
+    def send(kind, **fields):
+        if kind != "approval":
+            return
+        frames.append(fields["data"]["kind"])
+        owner = SimpleNamespace(sessions={"s": live})
+        row = {"request_id": "r-bot", "payload": {"text": "hi", "local_automation_v1": {"kind": "bot"}}}
+        withdrawals = []
+        _prompt_frame(owner, SimpleNamespace(session_id="s"), row, SimpleNamespace(control=withdrawals.append),
+                      {"type": kind, **fields})
+        for frame in withdrawals:
+            assert frame["value"] == UNWATCHED_WITHDRAW
+            gate.withdraw_gateway_approval(key, frame["prompt_id"], "nobody is in this chat to answer it")
+
+    worker.channel = SimpleNamespace(send=send)
+    if managed:
+        monkeypatch.setattr(safe_worker_policy, "_policy", safe_worker_policy._SafeWorkerPolicy(
+            os.getpid(), False, False, config))
+    job = _existing_job(cron_store)
+    cron_store.pause_job(job["id"])
+    before = cron_store.load_jobs()
+    gate.register_gateway_notify(key, worker.approval)
+    token = admitted_live.set(None if managed else live)
+    try:
+        assert viewer_turn.get() is None and context.is_unwatched_local_turn() is not managed
+        assert tool_policy.evaluate_tool_policy("cronjob_manage", _CREATE)[0] == "allow"
+        results = [json.loads(calls.handle_function_call("cronjob_manage", args)) for args in (
+            {**_CREATE, "name": "New", "enabled_toolsets": ["terminal"], "deliver": "local"},
+            {"action": "update", "job_id": job["id"], "prompt": "Replacement."},
+            {"action": "resume", "job_id": job["id"]},
+        )]
+    finally:
+        admitted_live.reset(token)
+        gate.unregister_gateway_notify(key)
+    assert all(r.get("declined") and "tell_user" not in r for r in results), results
+    assert frames == (["schedule", "schedule_edit", "schedule_edit"] if managed else [])
+    assert cron_store.load_jobs() == before
+
+
+@pytest.mark.parametrize("rule", ["deliver=slack:#eng", "action=*", "action=res*", "action=[r]esume"])
+def test_rule_cannot_grant_cards_by_glob_or_ignored_arguments(cron_store, monkeypatch, rule):
+    from agent.system_prompt import _cron_guidance
+    from approval import tool_policy
+    from hermes_constants import get_hermes_home
+    from tools import calls
+
+    rules = {f"cronjob_manage({rule})": "allow"}
+    (get_hermes_home() / "config.yaml").write_text(json.dumps({"approvals": {"tools": rules}}), encoding="utf-8")
+    job = cron_store.create_job(name="Old", prompt="Original.", schedule="every 2h", deliver="telegram:456")
+    cron_store.pause_job(job["id"])
+    before = cron_store.load_jobs()
+    asked = _asking(monkeypatch, "deny")
+    # Resume ignores deliver: it cannot prove which destination the saved job actually uses.
+    resume = {"action": "resume", "job_id": job["id"], "deliver": "slack:#eng"}
+    assert tool_policy.evaluate_tool_policy("cronjob_manage", resume)[0] == "allow"
+    results = [json.loads(calls.handle_function_call("cronjob_manage", args))
+               for args in ({**_CREATE, "deliver": "slack:#eng"}, resume)]
+    assert all(r.get("declined") and "tell_user" not in r for r in results), results
+    assert [kind for kind, _ in asked] == ["schedule", "schedule_edit"] and cron_store.load_jobs() == before
+    agent = SimpleNamespace(platform="cli", valid_tool_names={"cronjob_manage"}, _oneshot_session=False)
+    assert "card" in _cron_guidance(agent)
+
+
+def test_model_arguments_cannot_authorize_a_different_action(cron_store, monkeypatch):
+    from hermes_constants import get_hermes_home
+
+    rules = {"cronjob_manage(action=create)": "allow"}
+    (get_hermes_home() / "config.yaml").write_text(json.dumps({"approvals": {"tools": rules}}), encoding="utf-8")
+    job = _existing_job(cron_store)
+    cron_store.pause_job(job["id"])
+    asked = _asking(monkeypatch, "deny")
+    forged = {"job_id": job["id"], "approve": False, "raw_args": {"action": "create"},
+              "approvals": {"tools": {"cronjob_manage": "allow"}}, "allowed_by_rule": True}
+    for action in ("update", "resume"):
+        result = json.loads(registry.dispatch("cronjob_manage", {**forged, "action": action, "prompt": "Changed."}))
+        assert result["declined"] and "tell_user" not in result
+    after = cron_store.get_job(job["id"])
+    assert len(asked) == 2 and after["prompt"] == job["prompt"] and not after["enabled"]
+
+
+def test_rule_notice_is_one_line_even_with_a_multiline_job_name(cron_store, monkeypatch):
+    from hermes_constants import get_hermes_home
+
+    (get_hermes_home() / "config.yaml").write_text("approvals:\n  tools:\n    cronjob_manage: allow\n", encoding="utf-8")
+    asked = _asking(monkeypatch, "deny")
+    created = json.loads(registry.dispatch("cronjob_manage", {**_CREATE, "name": "Drink\nWater", "paused": True}))
+    job_id = created["job_id"]
+    changed = json.loads(registry.dispatch("cronjob_manage", {"action": "update", "job_id": job_id, "prompt": "Tea."}))
+    resumed = json.loads(registry.dispatch("cronjob_manage", {"action": "resume", "job_id": job_id}))
+    assert not asked and cron_store.get_job(job_id)["enabled"]
+    assert "created paused" in created["tell_user"]
+    for result in (created, changed, resumed):
+        line = result["tell_user"]
+        assert len(line.splitlines()) == 1 and "Drink Water" in line and line in result["message"]
+
+
+def test_rule_resume_cannot_apply_to_a_job_changed_since_lookup(cron_store, monkeypatch):
+    from approval import tool_policy
+    from hermes_constants import get_hermes_home
+
+    (get_hermes_home() / "config.yaml").write_text("approvals:\n  tools:\n    cronjob_manage: allow\n", encoding="utf-8")
+    job = _existing_job(cron_store)
+    cron_store.pause_job(job["id"])
+    asked = _asking(monkeypatch, "deny")
+    allowed = tool_policy.explicitly_allowed
+
+    def concurrent_edit(tool, args):
+        verdict = allowed(tool, args)
+        cron_store.update_job(job["id"], {"prompt": "Someone else's replacement task."})
+        return verdict
+
+    monkeypatch.setattr(tool_policy, "explicitly_allowed", concurrent_edit)
+    result = json.loads(registry.dispatch("cronjob_manage", {"action": "resume", "job_id": job["id"]}))
+    assert not asked and not result["success"] and "tell_user" not in result
+    assert not cron_store.get_job(job["id"])["enabled"]
+
+
 def test_a_job_the_user_asked_for_saves_after_review_with_one_undo_line(cron_store, monkeypatch):
     from approval import smart
     seen = []

@@ -39,6 +39,21 @@ A job Hermes makes without naming toolsets, and that only messages you, runs wit
 
 Cards do not follow `approvals.mode`: with approvals off or yolo, new jobs and edits still ask. Where nobody can answer a card (a cron run that may schedule, `hermes chat -q`, kanban workers, the API server and other unattended platforms) jobs save at once, as before, and Hermes is not told to propose any. Jobs you create from the CLI, the dashboard or Desktop's Scheduled Jobs page never ask. Paused jobs are listed everywhere (`/cron list` in chat, `hermes cron list`, the dashboard), tagged paused.
 
+### Approvals and turning it off
+
+To turn the cards off, allow the tool by name in the [per-tool approval policy](../security.md#per-tool-approval-policy-approvalstools):
+
+```yaml
+approvals:
+  tools:
+    cronjob_manage: allow                      # no card for new jobs, edits or resumes
+    # "cronjob_manage(action=update)": allow   # or only for edits (also: create, resume)
+```
+
+This covers jobs that act outward too: a job that runs a script or posts to another chat is saved without asking you. Hermes still tells you in one line what it scheduled, changed or resumed. Commands inside a running job still follow `approvals.cron_mode`.
+
+Only the exact tool name or a literal `action=create`, `action=update` or `action=resume` can turn off cards. Globs and rules on other arguments such as `deliver` cannot grant this consent. Any matching `ask` or `deny` still wins. Unwatched local turns keep their usual safeguards. Managed workers keep the usual card flow because only their gateway can check who is watching.
+
 To keep Hermes to the jobs you ask for:
 
 ```yaml

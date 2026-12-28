@@ -226,6 +226,24 @@ def _evaluate_or_unavailable(tool_name: str, args: Any) -> tuple[str | None, lis
         raise ToolPolicyUnavailable(f"{type(exc).__name__}: {exc}") from exc
 
 
+def explicitly_allowed(tool_name: str, args: Any) -> bool:
+    """Schedule-card consent requires the exact tool or its literal action, not an argument glob.
+
+    Check the full verdict first: even a rule on a field the handler ignores (e.g. deliver on
+    resume) can make the call stricter, but such a field must never grant consent.
+    """
+    try:
+        verb, deciding, _ = _evaluate_or_unavailable(tool_name, args)
+    except ToolPolicyUnavailable:
+        return False
+    raw = args.get("action") if isinstance(args, dict) else None
+    action = raw.strip().lower() if isinstance(raw, str) else ""  # as cronjob() dispatches it
+    if verb != "allow" or action not in {"create", "update", "resume"}:
+        return False
+    return any(rule.tool == tool_name.lower() and
+               (rule.arg is None or (rule.arg == "action" and rule.value == action)) for rule in deciding)
+
+
 def explain_tool_call(tool_name: str, args: Any) -> dict:
     """Dry-run preview of the decision for one call: never prompts, persists or runs anything.
     An unusable policy previews as ``deny`` with the reason, exactly as the runtime would block.
