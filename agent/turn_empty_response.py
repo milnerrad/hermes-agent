@@ -34,6 +34,18 @@ NOTIFICATION_NO_REPLY_EXIT = "notification_no_reply"
 # turn already leaves in the transcript (gateway.response_filters.LIVE_GATEWAY_SILENT_MARKERS).
 MACHINERY_NO_REPLY_ROW = "[SILENT]"
 
+# Unlike a human turn, completed notification housekeeping may need no delivery.
+# Keep this distinct from the legacy human nudge and select by typed provenance only.
+_EMPTY_NOTIFICATION_TOOL_RESPONSE_NUDGE = (
+    "This is recovery for an internal notification turn after tool calls. Process the tool results. "
+    "If the notification's housekeeping completed successfully and there is nothing user-visible "
+    "to add, reply with exactly [SILENT]. Otherwise continue any unfinished work and report "
+    "meaningful new information, failure, or work still pending. Do not use [SILENT] to hide "
+    "a failure, interruption, unresolved result, or required human-facing report. "
+    "The empty response was internal and was not delivered to the user. Do not apologize "
+    "for it, imply that the user received a blank message, or repeat an already delivered answer."
+)
+
 
 def _latest_user_display_kind(messages: list[dict[str, Any]]) -> str | None:
     for msg in reversed(messages):
@@ -330,7 +342,11 @@ def recover_empty_response(
         agent._last_content_tools_all_housekeeping = False
         logger.info("Empty response after tool calls — nudging model " "to continue processing")
         agent._buffer_diagnostic_status("⚠️ Model returned empty after tool calls — " "nudging to continue")
-        agent._empty_response_retry_hint = _EMPTY_TOOL_RESPONSE_NUDGE
+        agent._empty_response_retry_hint = (
+            _EMPTY_NOTIFICATION_TOOL_RESPONSE_NUDGE
+            if _latest_user_display_kind(messages) in MACHINERY_DISPLAY_KINDS
+            else _EMPTY_TOOL_RESPONSE_NUDGE
+        )
         final_response = None
         return _verdict("continue")
 

@@ -184,7 +184,7 @@ def _capture_routing_origin() -> dict[str, Any]:
 
 
 def _dispatch_task(record: dict[str, Any]) -> dict[str, Any]:
-    fields = (*DELEGATION_TASK_FIELDS, "task_transcripts", "hide_transcript_paths", *_ROUTING_KEYS)
+    fields = (*DELEGATION_TASK_FIELDS, "task_transcripts", "hide_transcript_paths", "owed_update", *_ROUTING_KEYS)
     task = {key: record[key] for key in fields if key in record}
     task["registration_id"] = record["_registration_id"] = uuid.uuid4().hex
     try:
@@ -1280,7 +1280,7 @@ def _dispatch_record(
     task_keys: Optional[dict[str, str]] = None,
     never_started: Optional[Callable[[str], dict[str, Any]]] = None,
     abandon_fn: Optional[Callable[[], None]] = None, children: tuple = (),
-    release_child: Optional[Callable[[Any], None]] = None,
+    release_child: Optional[Callable[[Any], None]] = None, owed_update: bool = False,
 ) -> dict[str, Any]:
     """The in-memory record of one single (``goals is None``) or batch unit. ``unit_limit``: at most this many of the
     slot's units hold a worker thread; the rest wait in its lane. ``never_started(why)``: the result of a unit that was
@@ -1290,6 +1290,11 @@ def _dispatch_record(
     in its lane (``settle_stopped_waiting``). ``abandon_fn``: called once the stale monitor force-finalizes the unit,
     before its lane place is released, so the call's launch control stops waiting on workers that no longer report
     (``waves.WaveGate.abandon``)."""
+    from agent.runtime_session_store import is_worker_process
+
+    # This is an owner-side gateway promise, not a compute-worker IPC field or an API-history wake.
+    gateway_update = (owed_update is True and parent_session_id and session_key and not origin_session_id
+                      and not is_worker_process())
     is_batch = goals is not None
     return {
         "delegation_id": delegation_id, "goal": goal, **({"goals": list(goals)} if is_batch else {}),
@@ -1303,6 +1308,7 @@ def _dispatch_record(
         # Recovery may run under a different terminal policy from dispatch.
         **({"task_transcripts": dict(task_transcripts), "hide_transcript_paths": not show_transcript_paths()}
            if task_transcripts else {}),
+        **({"owed_update": True} if gateway_update else {}),
         # Which of the call's ``goals`` this unit runs (None = all of them).
         **({"task_indexes": list(task_indexes)} if task_indexes is not None else {}),
         # Which of the call's tasks its units run (None = all of them): refused tasks never get a unit.
@@ -1473,7 +1479,7 @@ def dispatch_async_delegation_batch(
     task_keys: Optional[dict[str, str]] = None,
     never_started: Optional[Callable[[str], dict[str, Any]]] = None,
     abandon_fn: Optional[Callable[[], None]] = None, registration: Optional[Callable] = None, children: tuple = (),
-    release_child: Optional[Callable[[Any], None]] = None,
+    release_child: Optional[Callable[[Any], None]] = None, owed_update: bool = False,
 ) -> dict[str, Any]:
     """Dispatch a fan-out unit (a whole batch, or one ``group`` of a delegate_task call) as ONE
     background unit: ``runner`` runs its tasks and returns the combined ``{"results": [...],
@@ -1492,7 +1498,7 @@ def dispatch_async_delegation_batch(
     with registered_batch(
         [unit], goals=goals, context=context, toolsets=toolsets, role=role, session_key=session_key,
         parent_session_id=parent_session_id, origin_ui_session_id=origin_ui_session_id, origin_session_id=origin_session_id,
-        max_async_children=max_async_children, slot_key=slot_key,
+        max_async_children=max_async_children, slot_key=slot_key, owed_update=owed_update,
     ) as submit:
         return submit(delegation_id, runner)
 
@@ -1613,6 +1619,7 @@ def completion_event(record: dict[str, Any], result: dict[str, Any], status: str
         "context": record.get("context"), "toolsets": record.get("toolsets"), "role": record.get("role"),
         "model": record.get("model") if is_batch else (result.get("model") or record.get("model")),
         "status": status, **payload, "dispatched_at": dispatched_at, "completed_at": completed_at,
+        **({"owed_update": True} if status == "completed" and record.get("owed_update") is True else {}),
         **({} if is_batch else {"exit_reason": result.get("exit_reason")}),
         **{k: record[k] for k in _ROUTING_KEYS if record.get(k)},
         **{k: result[k] for k in _STALL_META_KEYS if k in result}}

@@ -388,7 +388,16 @@ class GatewayStartupMixin:
                 sendable.append(row)
                 continue
             try:
-                await self.async_session_store.clear_resume_pending(session_key)
+                from gateway.session_deferred_delivery import deferred_payload, deferred_target_session_id
+                deferred = deferred_payload(row)
+                if deferred is not None:
+                    expected = await asyncio.to_thread(deferred_target_session_id, self, row, deferred)
+                    if expected is None:
+                        continue  # never clear the new route owner's resume flag for an old typed reply
+                    if not await self.async_session_store.clear_resume_pending(session_key, expected_session_id=expected):
+                        raise RuntimeError("route changed before deferred reply resume clear")
+                else:
+                    await self.async_session_store.clear_resume_pending(session_key)
             except Exception:
                 logger.debug("clear_resume_pending failed for %s", session_key, exc_info=True)
                 if require_success:
@@ -535,14 +544,19 @@ class GatewayStartupMixin:
                 content = row.get("marker", RECOVERED_MARKER) + content
             metadata = {"thread_id": row["thread_id"]} if row.get("thread_id") else None
             try:
-                relay = getattr(adapter, "platform", None) is Platform.RELAY and row["platform"] != "relay"
-                send = (send_relay_obligation(self, adapter, row, content, metadata) if relay else
-                        adapter.send(chat_id=row["chat_id"], content=content, metadata=metadata))
-                if (row.get("session_key") or "").startswith("cron:"):
-                    send = recording_cron_delivery(send, partial(record_replayed_cron, row))
-                result = await send
-                if relay and result is None:
-                    continue  # deferred before sending; the claim's attempt was refunded
+                from gateway.session_deferred_delivery import deferred_payload, send_deferred_reply
+                deferred = deferred_payload(row)
+                if deferred is not None:
+                    result = await send_deferred_reply(self, row, deferred, adapter)
+                else:
+                    relay = getattr(adapter, "platform", None) is Platform.RELAY and row["platform"] != "relay"
+                    send = (send_relay_obligation(self, adapter, row, content, metadata) if relay else
+                            adapter.send(chat_id=row["chat_id"], content=content, metadata=metadata))
+                    if (row.get("session_key") or "").startswith("cron:"):
+                        send = recording_cron_delivery(send, partial(record_replayed_cron, row))
+                    result = await send
+                    if relay and result is None:
+                        continue  # deferred before sending; the claim's attempt was refunded
             except Exception as send_err:
                 logger.warning("obligation %s: redelivery send raised: %s", row["obligation_id"], send_err)
                 result = None

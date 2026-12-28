@@ -682,10 +682,10 @@ class TestBlockedVerdict:
         assert decision["verdict"] == "blocked"
         assert decision["status"] == "paused"
         assert decision["should_continue"] is False
-        assert "unachievable" in decision["message"].lower()
+        assert "Goal blocked" in decision["message"]
         assert mgr.state is not None
         assert mgr.state.status == "paused"
-        assert "unachievable" in (mgr.state.paused_reason or "").lower()
+        assert mgr.state.paused_reason == "judge blocked: the repo does not exist"
 
     def test_needs_user_pause_resumes_once_a_reply_clears_the_blocker(self, hermes_home):
         """A goal paused because it needs the user re-checks its blocker on each reply and resumes by

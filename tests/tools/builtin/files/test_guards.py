@@ -345,6 +345,133 @@ def test_binary_document_and_remote_binary_write_guards(tmp_path, monkeypatch):
         assert not renv.wrote
 
 
+@pytest.fixture
+def atomic_writer(tmp_path, monkeypatch):
+    _bind_local(monkeypatch, tmp_path)
+    return ShellFileOperations(LocalEnvironment(cwd=str(tmp_path)), cwd=str(tmp_path))
+
+
+@pytest.mark.platforms("posix")
+@pytest.mark.parametrize("mode", [0o444, 0o600, 0o751])
+def test_atomic_replace_preserves_mode_without_reopening_read_only_temp(tmp_path, atomic_writer, mode):
+    target = tmp_path / "target.txt"
+    target.write_bytes(b"before")
+    target.chmod(mode)
+    with target.open("rb") as old:
+        result = atomic_writer.write_file(str(target), "after")
+        assert not result.error and result.verified is True, result
+        assert old.read() == b"before"
+    assert target.read_bytes() == b"after"
+    assert stat.S_IMODE(target.stat().st_mode) == mode
+    assert list(tmp_path.glob(".hermes-tmp.*")) == []
+
+
+@pytest.mark.platforms("posix")
+@pytest.mark.parametrize("name", ["back\\slash.txt", "line\nbreak.txt"])
+def test_atomic_verify_escaped_filename(tmp_path, atomic_writer, name):
+    target = tmp_path / name
+    result = atomic_writer.write_file(str(target), "original\n")
+    assert target.read_bytes() == b"original\n"
+    assert not result.error and result.verified is True, result
+
+    target.write_bytes(b"tampered\n")
+    verified, failure = atomic_writer._verify_written_hash(str(target), b"original\n")
+    assert verified is False and "content hash differs" in failure.error
+    target.unlink()
+    assert atomic_writer._verify_written_hash(str(target), b"") == (None, None)
+
+
+@pytest.mark.platforms("posix")
+@pytest.mark.parametrize("absolute", [False, True])
+def test_atomic_write_missing_symlink_parents(tmp_path, atomic_writer, absolute):
+    link = tmp_path / "link.txt"
+    target = tmp_path / "not here" / "nested" / "target.txt"
+    destination = target if absolute else target.relative_to(tmp_path)
+    link.symlink_to(destination)
+    result = atomic_writer.write_file(str(link), "new")
+    assert link.is_symlink() and link.readlink() == destination
+    assert not result.error and result.verified is True, result
+    assert target.read_bytes() == b"new"
+    assert not list(tmp_path.rglob(".hermes-tmp.*"))
+
+
+@pytest.mark.platforms("posix")
+def test_atomic_write_keeps_resolved_symlink_and_refuses_directory(tmp_path, atomic_writer):
+    folder = tmp_path / "folder"
+    folder.mkdir()
+    target = folder / "private.txt"
+    target.write_bytes(b"old")
+    target.chmod(0o400)
+    link = tmp_path / "link"
+    link.symlink_to(target.relative_to(tmp_path))
+    result = atomic_writer.write_file(str(link), "new")
+    assert not result.error and result.verified is True, result
+    assert link.is_symlink() and target.read_bytes() == b"new"
+    assert stat.S_IMODE(target.stat().st_mode) == 0o400
+
+    link.unlink()
+    link.symlink_to(folder)
+    for path in (folder, link):
+        assert atomic_writer.write_file(str(path), "no").error
+        assert link.is_symlink() and list(folder.iterdir()) == [target]
+        assert not list(tmp_path.rglob(".hermes-tmp.*"))
+
+
+@pytest.mark.platforms("posix")
+def test_atomic_write_refuses_symlink_retargeted_after_probe(tmp_path, monkeypatch, atomic_writer):
+    safe = tmp_path / "safe"
+    safe.mkdir()
+    monkeypatch.setenv("HERMES_WRITE_SAFE_ROOT", str(safe))
+    link = safe / "link"
+    target = safe / "missing" / "target.txt"
+    link.symlink_to(target)
+    outside = tmp_path / "untouched.txt"
+    outside.write_bytes(b"old")
+    probe = atomic_writer._probe_write_target
+
+    def retarget(*args):
+        result = probe(*args)
+        link.unlink()
+        link.symlink_to(outside)
+        return result
+
+    monkeypatch.setattr(atomic_writer, "_probe_write_target", retarget)
+    result = atomic_writer.write_file(str(link), "no")
+    assert link.is_symlink() and link.readlink() == outside
+    assert outside.read_bytes() == b"old" and not target.parent.exists()
+    assert result.error and not list(tmp_path.rglob(".hermes-tmp.*"))
+
+
+@pytest.mark.platforms("posix")
+def test_atomic_write_unresolvable_link_fails_closed(tmp_path, atomic_writer):
+    link = tmp_path / "loop"
+    link.symlink_to(link.name)
+    result = atomic_writer.write_file(str(link), "no")
+    assert result.error and link.is_symlink()
+    assert not list(tmp_path.rglob(".hermes-tmp.*"))
+
+
+@pytest.mark.platforms("posix")
+def test_atomic_write_requires_private_temp_and_honors_umask(tmp_path, atomic_writer, monkeypatch):
+    target = tmp_path / "created.txt"
+    execute = atomic_writer._exec
+
+    def with_prelude(prelude):
+        def run(command, **kwargs):
+            return execute(prelude + command, **kwargs)
+        monkeypatch.setattr(atomic_writer, "_exec", run)
+
+    with_prelude("umask 027; ")
+    assert atomic_writer._atomic_write(str(target), "first").exit_code == 0
+    assert stat.S_IMODE(target.stat().st_mode) == 0o640
+
+    # Neither mktemp variant works: no predictable, non-exclusive fallback.
+    with_prelude("mktemp() { return 1; }; ")
+    assert atomic_writer._atomic_write(str(target), "second").exit_code != 0
+    assert target.read_bytes() == b"first"
+    assert not list(tmp_path.glob(".hermes-tmp.*"))
+
+
 def test_atomic_write_surrogates_eol_bom_verification_and_input_validation(tmp_path, monkeypatch):
     _bind_local(monkeypatch, tmp_path)
     ops = ShellFileOperations(LocalEnvironment(cwd=str(tmp_path)), cwd=str(tmp_path))

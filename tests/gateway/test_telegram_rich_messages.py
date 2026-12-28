@@ -251,6 +251,21 @@ async def test_plain_markdown_stays_on_legacy_path():
 
 
 @pytest.mark.asyncio
+async def test_rich_all_markdown_routes_plain_markdown_to_rich():
+    """Local/operator opt-in: render ordinary markdown through Bot API rich too."""
+    adapter = _make_adapter(extra={"rich_all_markdown": True})
+
+    result = await adapter.send("12345", "## Heading\n\nHello **there**")
+
+    assert result.success is True
+    bot = adapter._bot
+    assert bot is not None
+    bot.do_api_request.assert_awaited_once()
+    bot.send_message.assert_not_called()
+    assert _rich_api_kwargs(adapter)["rich_message"]["markdown"] == "## Heading\n\nHello **there**"
+
+
+@pytest.mark.asyncio
 async def test_expect_edits_metadata_keeps_preview_on_legacy_path():
     adapter = _make_adapter()
 
@@ -388,7 +403,7 @@ async def test_rich_transport_error_redacts_bot_token_even_when_redaction_disabl
 
     assert result.success is False
     assert result.error is not None
-    assert token not in result.error
+    assert token.casefold() not in result.error.casefold()
     assert "bot123456789:***/sendRichMessage" in result.error
     adapter._bot.send_message.assert_not_called()
 
@@ -411,10 +426,10 @@ async def test_legacy_send_error_redacts_bot_token_without_traceback(monkeypatch
 
     assert result.success is False
     assert result.error is not None
-    assert token not in result.error
-    assert "bot123456789:***/sendMessage" in result.error
-    assert token not in caplog.text
-    assert "bot123456789:***/sendMessage" in caplog.text
+    assert token.casefold() not in result.error.casefold()
+    assert "bot123456789:***/sendmessage" in result.error.lower()
+    assert token.casefold() not in caplog.text.casefold()
+    assert "bot123456789:***/sendmessage" in caplog.text.lower()
     adapter._bot.do_api_request.assert_not_called()
 
 
@@ -773,10 +788,10 @@ async def test_legacy_edit_error_logs_redacted_bot_token_without_traceback(monke
 
     assert result.success is False
     assert result.error is not None
-    assert token not in result.error
-    assert "bot123456789:***/editMessageText" in result.error
-    assert token not in caplog.text
-    assert "bot123456789:***/editMessageText" in caplog.text
+    assert token.casefold() not in result.error.casefold()
+    assert "bot123456789:***/editmessagetext" in result.error.lower()
+    assert token.casefold() not in caplog.text.casefold()
+    assert "bot123456789:***/editmessagetext" in caplog.text.lower()
 
 
 # --------------------------------------------------------------------------

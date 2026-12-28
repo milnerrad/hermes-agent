@@ -161,8 +161,10 @@ def _reply_anchor_for_event(event) -> str | None:
     platform = _platform_name(getattr(source, "platform", None))
     thread_id = getattr(source, "thread_id", None)
     raw_message = getattr(event, "raw_message", None)
-    if getattr(event, "internal", False) or (platform == "slack" and isinstance(raw_message, dict)
-                                             and raw_message.get("_hermes_no_thread_response")):
+    if (getattr(event, "internal", False)
+            or isinstance(getattr(event, "_goal_continuation_pin", None), tuple)
+            or (platform == "slack" and isinstance(raw_message, dict)
+                and raw_message.get("_hermes_no_thread_response"))):
         # A synthetic wake's message_id is its producer identity, not a platform id (Telegram int()s
         # it; #52694). A Slack reaction handoff is a new top-level message, not a thread reply.
         return None
@@ -3967,6 +3969,15 @@ class BasePlatformAdapter(_SessionModelSettingsMixin, ABC):
         delivery_adapter: "BasePlatformAdapter") -> None:
         """Settle a ledgered final from its send result (``base_delivery_ledger.finalize_final_obligation``)."""
         await finalize_final_obligation(self, obligation_id, result, event, delivery_adapter)
+        # A refused final can commit its failed row after Telegram's healthy-edge sweep.
+        # Replacement-adapter and timed retries are already handled by the ledger helper.
+        if not getattr(result, "success", False) and getattr(result, "error", None) == "send_path_degraded":
+            try:
+                replay = getattr(delivery_adapter, "_replay_late_send_path_refusal", None)
+                if callable(replay) and self._final_delivery_adapter(event.source) is delivery_adapter:
+                    await replay()
+            except Exception as exc:
+                logger.warning("Late send-path refusal replay failed (%s)", type(exc).__name__)
 
     async def _deliver_media_attachments(
         self, event: MessageEvent, media_files: list, local_files: list, *,

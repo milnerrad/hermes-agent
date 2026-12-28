@@ -2,12 +2,13 @@
 default: a child that ran on the session's route resumes, and a stand-in that cannot be built never turns automatic
 resumes off."""
 import json
+from queue import Queue
 from unittest.mock import patch
 
 import pytest
 
 from tests.tools.test_delegate_auto_resume import _settled, _AlwaysLimited, _enable, _repo
-from tests.tools.test_delegate_continue import _parent
+from tests.tools.test_delegate_continue import _parent, _ScriptedModel
 from tests.tools.test_delegate_resumable import _db_rows
 
 KEY = "agent:main:telegram:dm:42"
@@ -17,7 +18,7 @@ DEFAULT_ROUTE = {"model": "default-model", "provider": "custom", "base_url": "ht
                  "api_key": "test-key"}
 
 
-def _limited_child_of_session(tmp_path):
+def _limited_child_of_session(tmp_path, *, owed_update=False):
     from gateway.session_context import clear_session_vars, set_session_vars
     from agent.subagents.spawn import delegate_task
     from tools.terminal_tool import record_session_cwd
@@ -31,7 +32,7 @@ def _limited_child_of_session(tmp_path):
     try:
         with patch("run_agent.AIAgent", side_effect=model):
             out = json.loads(delegate_task(tasks=[{"goal": "task on the session's route"}], background=True,
-                                           parent_agent=parent))
+                                           parent_agent=parent, owed_update=owed_update))
             _settled(out["delegation_id"])
     finally:
         clear_session_vars(tokens)
@@ -84,6 +85,50 @@ def test_stand_in_uses_the_same_provider_routing_as_a_normal_turn(tmp_path):
     assert {k: v for k, v in built[0].items() if k.startswith("provider_") or k.startswith("providers_")} == {
         "providers_allowed": ["a"], "providers_ignored": ["b"], "providers_order": ["a"], "provider_sort": "price",
         "provider_require_parameters": True, "provider_data_collection": "deny"}
+
+
+@pytest.mark.parametrize("owed,manual,expected", [
+    pytest.param(True, False, True, id="owed-auto"),
+    pytest.param(False, False, False, id="ordinary-auto"),
+    pytest.param(True, True, False, id="owed-manual"),
+    pytest.param(1, False, False, id="non-boolean-auto"),
+])
+def test_only_automatic_resume_preserves_the_original_owed_update(tmp_path, monkeypatch, owed, manual, expected):
+    from gateway.session_context import clear_session_vars, set_session_vars
+    from agent.subagents.auto_resume import tick
+    from agent.subagents.background import restore_undelivered_completions
+    from agent.subagents.spawn import delegate_task
+    from terminal_backends.process_registry import process_registry
+
+    queue = Queue()
+    monkeypatch.setattr(process_registry, "completion_queue", queue)
+    parent, _, sid = _limited_child_of_session(tmp_path, owed_update=owed)
+    assert queue.empty()  # the provider stop was silent while an automatic resume was pending
+    model = _ScriptedModel()
+    if manual:
+        tokens = set_session_vars(platform="telegram", chat_id="42", chat_type="dm", session_key=KEY,
+                                  session_id=parent.session_id)
+        try:
+            with patch("run_agent.AIAgent", side_effect=model):
+                out = json.loads(delegate_task(action="continue", subagent_id=sid, message="finish",
+                                               background=True, parent_agent=parent, owed_update=True))
+                assert out.get("status") == "dispatched", out
+        finally:
+            clear_session_vars(tokens)
+    else:
+        factory, start = _start(_runner(), model, [])
+        with patch("run_agent.AIAgent", side_effect=factory):
+            assert tick(start, capacity=3) == [sid], _db_rows(parent)[sid][2].get("auto_note")
+
+    event = queue.get(timeout=10)
+    assert event["status"] == "completed" and event["results"][0]["subagent_id"] == sid
+    assert (event["session_key"], event["parent_session_id"]) == (KEY, parent.session_id)
+    replay = Queue()
+    assert restore_undelivered_completions(replay) == 1
+    persisted = replay.get_nowait()
+    assert persisted["delegation_id"] == event["delegation_id"]
+    assert event.get("owed_update", False) is expected
+    assert persisted.get("owed_update", False) is expected
 
 
 def test_the_stand_in_parent_runs_on_the_sessions_own_tier_not_the_runners_last_one(tmp_path):

@@ -4,10 +4,9 @@ Companion to the #98424 fail-closed boundary and the #98741/#99710 typed
 timeout chain: when ``build_turn_context`` raises
 ``PreflightCompressionTimedOut``, ``run_conversation`` must convert it into
 the same typed recovery dict the in-loop timeout consumers return —
-``failed=True`` + ``compression_exhausted=True`` + the actionable message —
-because the gateway's generic exception handler deliberately hides raw
-exception text from users (it would deliver "Sorry, I encountered an
-unexpected error" and skip the clean-session recovery contract).
+``failed=True`` with a retryable compression-timeout reason, retained accepted
+input, and no permanent-exhaustion/reset authority. The gateway's generic
+exception handler deliberately hides raw exception text from users.
 """
 
 from __future__ import annotations
@@ -77,7 +76,12 @@ def test_turn_start_preflight_timeout_returns_typed_result_not_exception():
     agent.client.chat.completions.create.assert_not_called()
     assert result["failed"] is True
     assert result["completed"] is False
-    assert result["compression_exhausted"] is True
+    assert not result.get("compression_exhausted")
+    assert result["failure_reason"] == "context_compression_timeout"
+    assert result["failure_retryable"] is True
+    assert result["accepted_user_input"] is True
+    assert result["messages"][-1]["role"] == "user"
+    assert result["messages"][-1]["content"] == "continue"
     assert result["turn_exit_reason"] == "context_compression_timeout"
     # The actionable preflight guidance survives into both user-facing fields.
     assert "provider call was not sent" in result["final_response"]

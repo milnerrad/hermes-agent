@@ -2,7 +2,7 @@
 
 ``context_management=[{"type": "compaction", "compact_threshold": N}]`` makes the server
 summarize older context into an opaque ``compaction`` item once the input crosses N tokens.
-Official Codex OAuth tries every model by default. The direct OpenAI API
+Official Codex OAuth tries models by default, subject to exact Sol eligibility. The direct OpenAI API
 remains opt-in and limited to gpt-5.6. The local compressor stays armed as fallback
 (native threshold clamped below the local trigger); compaction items
 ride the ``codex_reasoning_items`` sidecar. No transport imports (shared gate, no cycles).
@@ -79,6 +79,14 @@ def is_native_compaction_model(
     model = (model or "").strip()
     if not model:
         return False
+    # Preserve the exact Sol picker allowlist; other models (including Astra)
+    # follow the upstream OAuth policy. A proxy capability cannot opt Sol in.
+    if "-sol" in model.lower():
+        return (
+            model.lower() in {"gpt-6.1-sol", "gpt-6.1-sol-900k", "gpt-6.2-sol", "gpt-6.2-sol-900k"}
+            and (provider or "").strip().lower() == "openai-codex"
+            and is_official_codex_base_url(base_url or "")
+        )
     if (provider or "").strip().lower() == "openai-codex":
         return is_official_codex_base_url(base_url or "")
     # Older direct API models can stall instead of rejecting context_management.

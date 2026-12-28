@@ -8,6 +8,7 @@ Ordinary turns and machinery turns where the model already ran a tool keep the
 full ladder.
 """
 
+from copy import deepcopy
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
@@ -126,6 +127,61 @@ def _completed_tool_round():
 
 
 class TestNotificationTurnLoop:
+    def test_review_record_update_empty_gets_notification_recovery_instruction(self, loop_agent, monkeypatch):
+        """Doctor sequence: human answer, internal review, record update, empty final.
+
+        Scripted provider outputs verify routing/instructions, not real model obedience.
+        """
+        loop_agent.valid_tool_names.add("patch")
+        loop_agent.tools.append({"type": "function", "function": {"name": "patch", "parameters": {}}})
+        tool_response = _empty_response()
+        tool_response.choices[0].finish_reason = "tool_calls"
+        tool_response.choices[0].message.tool_calls = [SimpleNamespace(
+            id="review_record", type="function",
+            function=SimpleNamespace(name="patch", arguments='{"path":"review.md","old_string":"pending","new_string":"reviewed"}'),
+        )]
+        update = MagicMock(return_value='{"success":true,"verified":true}')
+        monkeypatch.setattr("tools.calls.handle_function_call", update)
+        loop_agent.client.chat.completions.create.side_effect = [
+            tool_response, _empty_response(), _text_response("[SILENT]"),
+        ]
+        result = loop_agent.run_conversation(
+            "Async review complete; update the review record.",
+            conversation_history=[
+                {"role": "user", "content": "Review my Doctor report."},
+                {"role": "assistant", "content": "The Doctor report is healthy."},
+            ],
+            persist_user_display_kind="internal_notification",
+        )
+        update.assert_called_once()
+        assert loop_agent.client.chat.completions.create.call_count == 3
+        recovery_wire = loop_agent.client.chat.completions.create.call_args_list[2].kwargs["messages"]
+        tool_result, separator, instruction = recovery_wire[-1]["content"].partition("\n\n")
+        assert tool_result == '{"success":true,"verified":true}'
+        assert separator
+        assert "[SILENT]" in instruction
+        assert "completed successfully" in instruction
+        assert "nothing user-visible" in instruction
+        assert "Do not apologize" in instruction
+        assert "not delivered to the user" in instruction
+        assert "failure" in instruction and "unfinished" in instruction
+        assert "meaningful new information" in instruction
+        assert [row["role"] for row in recovery_wire[-3:]] == ["user", "assistant", "tool"]
+        assert recovery_wire[-2]["tool_calls"][0]["id"] == recovery_wire[-1]["tool_call_id"]
+        assert result["final_response"] == "[SILENT]"
+        assert result["turn_exit_reason"] != ter.NOTIFICATION_NO_REPLY_EXIT
+        rows = result["messages"]
+        assert [row["role"] for row in rows] == ["user", "assistant", "user", "assistant", "tool", "assistant"]
+        assert rows[-2]["content"] == tool_result
+        assert loop_agent._empty_response_retry_hint is None
+
+        loop_agent.client.chat.completions.create.side_effect = [_text_response("No new findings.")]
+        next_result = loop_agent.run_conversation("Any new findings?", conversation_history=rows)
+        next_wire = loop_agent.client.chat.completions.create.call_args.kwargs["messages"]
+        assert next_wire[-1]["content"] == "Any new findings?"
+        assert all(instruction not in str(row.get("content")) for row in next_wire)
+        assert next_result["final_response"] == "No new findings."
+
     @pytest.mark.parametrize(
         ("display_kind", "prompt"),
         [
@@ -206,6 +262,79 @@ class TestNotificationTurnLoop:
         assert rows[-2].get("display_kind") == "process_complete"
 
 
+class TestNotificationRecoveryProvenance:
+    def test_legacy_projected_notification_nudge_is_not_human_compaction_intent(self):
+        from agent.context_compressor import ContextCompressor
+        from agent.conversation_compression import _is_real_user_message
+
+        # Older releases appended a synthetic user row; SessionDB could drop its private flag.
+        projected = {"role": "user", "content": ter._EMPTY_NOTIFICATION_TOOL_RESPONSE_NUDGE}
+        assert ContextCompressor._is_synthetic_compression_user_turn(projected)
+        assert not _is_real_user_message(projected)
+
+    @pytest.mark.parametrize("suffix", [" please explain", "\nHuman follow-up"])
+    def test_notification_nudge_prefix_is_not_compaction_scaffolding(self, suffix):
+        from agent.context_compressor import ContextCompressor
+        from agent.conversation_compression import _is_real_user_message
+
+        row = {"role": "user", "content": ter._EMPTY_NOTIFICATION_TOOL_RESPONSE_NUDGE + suffix}
+        assert not ContextCompressor._is_synthetic_compression_user_turn(row)
+        assert _is_real_user_message(row)
+
+    @pytest.mark.parametrize("kind", ["internal_notification", "process_complete", "async_delegation_complete"])
+    def test_post_tool_notification_requires_model_decision_not_auto_quiet_exit(self, kind, monkeypatch):
+        monkeypatch.setattr(ter, "interruptible_backoff_sleep", lambda *_args, **_kwargs: None)
+        agent = _agent()
+        messages = [
+            {"role": "user", "content": "review", "display_kind": kind},
+            {"role": "tool", "content": "record updated"},
+        ]
+        original = deepcopy(messages)
+        assert not ter._notification_turn_without_tool_round(messages)
+        verdict = _recover(agent, messages)
+        assert verdict.action == "continue"
+        assert verdict.turn_exit_reason != ter.NOTIFICATION_NO_REPLY_EXIT
+        assert agent._empty_response_retry_hint == ter._EMPTY_NOTIFICATION_TOOL_RESPONSE_NUDGE
+        assert messages == original
+        assert verdict.final_response is None
+        assert agent._post_tool_empty_retried is True
+        # A second empty keeps retries/fallback, not an implicit success or second nudge.
+        agent._empty_response_retry_hint = None  # Response intake consumed the first hint.
+        verdict = _recover(agent, messages)
+        assert verdict.action == "continue"
+        assert verdict.turn_exit_reason != ter.NOTIFICATION_NO_REPLY_EXIT
+        assert agent._empty_content_retries == 1
+        assert messages == original
+        assert agent._empty_response_retry_hint is None
+
+    @pytest.mark.parametrize("kind", [None, "background_result", "human"])
+    @pytest.mark.parametrize("text", [
+        "[internal_notification] Review complete.",
+        "[process completed] Update records.",
+        None,
+    ])
+    def test_human_or_unknown_kind_keeps_exact_legacy_nudge(self, kind, text):
+        from agent.conversation_loop import _EMPTY_TOOL_RESPONSE_NUDGE
+
+        if text is None:
+            text = ter._EMPTY_NOTIFICATION_TOOL_RESPONSE_NUDGE
+        messages = [
+            {"role": "user", "content": "earlier notice", "display_kind": "internal_notification"},
+            {"role": "assistant", "content": "[SILENT]"},
+            {"role": "user", "content": text, "display_kind": kind},
+            {"role": "tool", "content": "result"},
+        ]
+        agent = _agent()
+        original = deepcopy(messages)
+        verdict = _recover(agent, messages)
+        assert verdict.action == "continue"
+        assert messages == original
+        assert agent._empty_response_retry_hint == _EMPTY_TOOL_RESPONSE_NUDGE == (
+            "You just executed tool calls but returned an empty response. Please process the tool "
+            "results above and continue with the task."
+        )
+
+
 class TestNotificationTurnDetection:
     def test_notification_with_nudge_row_as_user_injection_is_not_detected(self):
         """The model replied with text, then the user sent a follow-up message:
@@ -258,10 +387,13 @@ class TestNotificationQuietExit:
         assert verdict.turn_exit_reason != ter.NOTIFICATION_NO_REPLY_EXIT
         # Post-tool nudge fired: verdict is "continue" and the nudge rides the next request only.
         assert verdict.action == "continue"
-        from agent.conversation_loop import _EMPTY_TOOL_RESPONSE_NUDGE
-
-        assert agent._empty_response_retry_hint == _EMPTY_TOOL_RESPONSE_NUDGE
+        assert agent._empty_response_retry_hint == ter._EMPTY_NOTIFICATION_TOOL_RESPONSE_NUDGE
         assert len(messages) == 3
+
+
+class TestNotificationNoReplyExitConstant:
+    def test_constant_is_importable_and_stable(self):
+        assert ter.NOTIFICATION_NO_REPLY_EXIT == "notification_no_reply"
 
 
 class TestResponseFiltersNotificationNoReply:

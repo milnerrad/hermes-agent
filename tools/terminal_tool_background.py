@@ -239,6 +239,16 @@ def spawn_background_process(
             result_data["hint"] = (existing + "\n\n" + _HOMEBREW_CI_POLLER_HINT if existing
                                    else _HOMEBREW_CI_POLLER_HINT)
 
+        from agent.delegation_context import is_delegated_child_context
+        if is_delegated_child_context() and (notify_on_complete or watch_patterns):
+            result_data["notify_on_complete"] = False
+            result_data["subagent_note"] = _SUBAGENT_NOTIFY_NOTE
+            if watch_patterns:
+                result_data["watch_patterns_ignored"] = (
+                    "Subagent background notifications are suppressed; wait, stop, or hand off the process."
+                )
+            notify_on_complete, watch_patterns = False, None
+
         notify_on_complete, watch_patterns = _apply_async_support(
             proc_session, result_data, notify_on_complete, watch_patterns)
         watch_patterns, conflict_note = _resolve_notification_flag_conflict(
@@ -255,11 +265,7 @@ def spawn_background_process(
             result_data["notify_on_complete"] = True
             if proc_session.watcher_platform:
                 _register_completion_watcher(process_registry, proc_session, session_key)
-            from agent.delegation_context import is_delegated_child_context
-            if is_delegated_child_context():
-                result_data["notify_on_complete"] = False
-                result_data["subagent_note"] = _SUBAGENT_NOTIFY_NOTE
-            elif heartbeat_seconds and "completion_delivery" in result_data:
+            if heartbeat_seconds and "completion_delivery" in result_data:
                 # A finite turn's stop gate delivers the completion only; nothing routes a heartbeat.
                 result_data["heartbeat_ignored"] = "heartbeats are not delivered in a one-shot run"
             elif heartbeat_seconds:
@@ -303,7 +309,10 @@ def yield_to_background_handler(
     is adopted by the process registry as a notify-on-complete background session and the
     partial output is returned to the model right away. Other backends return None (no
     adoptable host process) and the foreground wait continues."""
-    if env_type != "local":
+    from agent.delegation_context import is_delegated_child_context
+
+    # Adoption arms a completion at registration time, before routing can be suppressed.
+    if env_type != "local" or is_delegated_child_context():
         return None
 
     def _handler(proc, output_so_far: str, held_back: str) -> dict:

@@ -1,10 +1,4 @@
-"""The referenced-script walk sees the same inert-heredoc-masked view as the direct scan (#110422).
-
-``_direct_lifecycle_scan`` masks provably-inert heredoc bodies (quoted delimiter, allowlisted
-data consumer such as ``python3 - <<'PY'``), but ``_contains_unsafe_gateway_action`` walked
-referenced scripts and ``sh -c`` payloads on the raw command, so a >1 MiB data path mentioned
-inside the Python body failed closed as an oversized "script".
-"""
+"""Lifecycle guards distinguish inert mentions from executable heredoc content and launches."""
 
 import pytest
 
@@ -116,6 +110,116 @@ def test_inert_heredoc_body_script_path_still_read(tmp_path):
     command = f"python3 - <<'PY'\nimport os\nos.system('{script}')\nPY"
     assert guard(command, cwd=str(tmp_path)) is True
 
+@pytest.mark.parametrize(
+    ("invocation", "target_name", "remote", "expected"),
+    [
+        pytest.param("os.system('{target}')", "restart.sh", False, True, id="os-system-path-only"),
+        pytest.param(
+            "os.system('bash {target}')",
+            "restart.sh",
+            False,
+            True,
+            id="os-system-command-string",
+        ),
+        pytest.param(
+            'os.system(\'bash "{target}"\')',
+            "restart helper.sh",
+            False,
+            True,
+            id="os-system-command-string-quoted-spaced-path",
+        ),
+        pytest.param(
+            "subprocess.run('bash {target}', shell=True)",
+            "restart.sh",
+            True,
+            True,
+            id="subprocess-command-string-shell-true",
+        ),
+        pytest.param(
+            "subprocess.run(['bash', '{target}'], check=True)",
+            "restart.sh",
+            False,
+            True,
+            id="list-argv-unspaced-path",
+        ),
+        pytest.param(
+            "subprocess.run(['bash', '{target}'], check=True)",
+            "restart helper.sh",
+            False,
+            True,
+            id="list-argv-spaced-path",
+        ),
+        pytest.param(
+            "subprocess.run(('bash', '{target}'), check=True)",
+            "restart.sh",
+            True,
+            True,
+            id="tuple-argv-unspaced-path",
+        ),
+        pytest.param(
+            "subprocess.run(('bash', '{target}'), check=True)",
+            "restart helper.sh",
+            True,
+            True,
+            id="tuple-argv-spaced-path",
+        ),
+        pytest.param(
+            "subprocess.run(['printf', 'release notes'], check=True)",
+            None,
+            False,
+            False,
+            id="benign-list-argv-spaced-data",
+        ),
+        pytest.param(
+            "subprocess.run(('printf', 'release notes'), check=True)",
+            None,
+            False,
+            False,
+            id="benign-tuple-argv-spaced-data",
+        ),
+        pytest.param(
+            'os.system(\'printf "release notes"\')',
+            None,
+            False,
+            False,
+            id="benign-command-text",
+        ),
+    ],
+)
+def test_inert_python_programmatic_command_matrix(
+    tmp_path,
+    invocation,
+    target_name,
+    remote,
+    expected,
+):
+    """Programmatic command strings retain shell text; explicit argv retains boundaries."""
+    target = None
+    if target_name is not None:
+        target = f"/remote/{target_name}" if remote else str(tmp_path / target_name)
+        if not remote:
+            (tmp_path / target_name).write_text(
+                "#!/bin/sh\nhermes gateway restart\n",
+                encoding="utf-8",
+            )
+        invocation = invocation.format(target=target)
+
+    requested: list[str] = []
+
+    def read_remote_script(path: str):
+        requested.append(path)
+        if path == target:
+            return "#!/bin/sh\nhermes gateway restart\n"
+        return None
+
+    command = f"python3 - <<'PY'\nimport os\nimport subprocess\n{invocation}\nPY"
+    assert guard(
+        command,
+        cwd=str(tmp_path),
+        read_remote_script=read_remote_script,
+    ) is expected
+    assert requested == ([target] if remote else [])
+
 
 def test_mentioned_data_file_that_cannot_be_scanned_is_not_a_verdict(tmp_path, monkeypatch):
     """A file only MENTIONED in an inert body may exhaust the text budget (one >64 KiB line), pull
@@ -181,3 +285,20 @@ def test_unscannable_own_cron_script_raises_named_refusal(tmp_path, shape):
     message = str(excinfo.value)
     assert "could not scan" in message and str(script) in message
     assert "contains a gateway lifecycle command" not in message
+
+
+def test_programmatic_launch_uses_executed_read_limits(tmp_path):
+    from cron.lifecycle_guard import scan_gateway_lifecycle
+
+    path = _big_file(tmp_path)
+    command = f"python3 - <<'PY'\nsubprocess.run(['sh', '{path}'])\nPY"
+    unsafe, refusal = scan_gateway_lifecycle(command, cwd=str(tmp_path))
+    assert unsafe and refusal
+
+
+def test_programmatic_launch_retains_pid_guard(tmp_path):
+    from cron.lifecycle_guard import scan_gateway_lifecycle
+
+    command = "python3 - <<'PY'\nsubprocess.run(['kill', '81234'])\nPY"
+    assert scan_gateway_lifecycle(command, cwd=str(tmp_path), gateway_pid=81234) == (True, None)
+    assert scan_gateway_lifecycle(command, cwd=str(tmp_path), gateway_pid=81235) == (False, None)

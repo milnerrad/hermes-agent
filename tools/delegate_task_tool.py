@@ -203,6 +203,10 @@ DELEGATE_TASK_SCHEMA: dict[str, Any] = {
                     "delegation.max_concurrent_children. Required when spawning."
                 ),
             },
+            "owed_update": _p(
+                "boolean", "For a background spawn in a gateway chat: set true only if the user is owed a "
+                "follow-up when this work finishes. Omit for work that may be absorbed silently.",
+            ),
             # `background` (bool) is also accepted — DEPRECATED, ignored: top-level
             # delegations always run in the background. Unadvertised; do not re-add.
             "action": _p(
@@ -300,6 +304,7 @@ registry.register(
         background=_model_background_value(args, kw.get("parent_agent")), output_schema=args.get("output_schema"),
         images=args.get("images"), action=args.get("action"), subagent_id=args.get("subagent_id"), message=args.get("message"),
         parent_agent=kw.get("parent_agent"), fail_fast=args.get("fail_fast"),
+        owed_update=args.get("owed_update") is True,
     ),
     check_fn=check_delegate_requirements,
     emoji="🔀",

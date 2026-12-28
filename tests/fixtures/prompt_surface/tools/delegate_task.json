@@ -19,6 +19,10 @@
         "description": "Required for action='steer': the course correction, delivered to the child as a user message after its current tool calls. Be directive and specific. For 'continue': the child's next instruction.",
         "type": "string"
       },
+      "owed_update": {
+        "description": "For a background spawn in a gateway chat: set true only if the user is owed a follow-up when this work finishes. Omit for work that may be absorbed silently.",
+        "type": "boolean"
+      },
       "subagent_id": {
         "description": "Required for action='steer'/'stop'/'continue' (ids from the spawn response or action='list').",
         "type": "string"

@@ -3763,8 +3763,13 @@ Write only the summary body. Do not include any preamble or prefix."""
 
     @classmethod
     def _is_synthetic_compression_user_turn(cls, message: Any) -> bool:
-        """Recognize internal user-role rows via the single authoritative session_rules.turns owner."""
-        return _turns.is_synthetic_compression_user_turn(message)
+        """Keep crash-persisted notification recovery prompts out of the human anchors."""
+        if _turns.is_synthetic_compression_user_turn(message):
+            return True
+        if not isinstance(message, dict) or message.get("role") != "user":
+            return False
+        from agent.turn_empty_response import _EMPTY_NOTIFICATION_TOOL_RESPONSE_NUDGE
+        return _turns.flatten_message_text(message.get("content")).strip() == _EMPTY_NOTIFICATION_TOOL_RESPONSE_NUDGE
 
     @staticmethod
     def _validate_summary_user_provenance(summary: str, has_user_turn: bool) -> None:
@@ -4581,14 +4586,15 @@ Write only the summary body. Do not include any preamble or prefix."""
             ((failure_class, message) for flag, failure_class, message in _TERMINAL_SUMMARY_FAILURES if getattr(self, flag)),
             None,
         )
-        if terminal_failure is None and not self.abort_on_summary_failure:
+        from agent.native_backup_timeout import native_backup_preserves_history
+        if terminal_failure is None and not self.abort_on_summary_failure and not native_backup_preserves_history():
             return False
         self._last_summary_dropped_count = 0  # nothing actually dropped
         self._last_summary_fallback_used = False
         self._last_compress_aborted = True
         failure_class, message = terminal_failure or (
             "summary_generation_aborted",
-            "Summary generation failed — aborting compression (compression.abort_on_summary_failure=true). "
+            "Summary generation failed — aborting compression (configured preservation or bounded native backup). "
             "%d message(s) preserved unchanged. Conversation is frozen until the next /compress or /new.",
         )
         telemetry["failure_class"] = failure_class

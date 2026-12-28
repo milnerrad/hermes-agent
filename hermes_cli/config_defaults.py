@@ -370,11 +370,17 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "persistent_shell": True,
         "ssh_sync_files": True,
         "ssh_passthrough_env": True,
+        # Linux local terminal only; direct OpenSSH with strict host verification.
+        # May restart this gateway if the operator's SSH destination leads back here.
+        "ssh_gateway_restart": False,
     },
     "web": {
-        "backend": "",           # shared fallback — applies to both search and extract
+        "backend": "",           # shared selection — applies to both search and extract
         "search_backend": "",    # per-capability override for web_search (e.g. "searxng")
         "extract_backend": "",   # per-capability override for web_extract (e.g. "native")
+        "fallback_backend": "",  # request-level configured secondary for both capabilities
+        "search_fallback_backend": "",  # per-capability secondary for web_search
+        "extract_fallback_backend": "",  # per-capability secondary for web_extract
         # per-page char budget for web_extract; larger pages truncate, full text kept in cache/web
         "extract_char_limit": 15000,
         # Keyless free-tier ring: with NO web backend configured or keyed, web_search/web_extract
@@ -626,7 +632,8 @@ DEFAULT_CONFIG: dict[str, Any] = {
         # Inactivity budget for in-agent compress_context (loop, /compress, preflight); same
         # progress-aware semantics as hygiene_timeout_seconds. 0 = disable the owned wrapper
         # (callers passing commit_fence, e.g. gateway hygiene, never use it). Floored at the auxiliary
-        # compression request timeout (auxiliary.compression.timeout, min 300s): the host never judges
+        # compression request timeout (auxiliary.compression.timeout, default floor 300s; an explicit
+        # positive user timeout is honored): the host never judges
         # silence before the summary request itself would time out.
         "context_timeout_seconds": 120,
         # Absolute cap on the *pre-commit* compress_context wait (summary/stream phase) even while
@@ -634,6 +641,10 @@ DEFAULT_CONFIG: dict[str, Any] = {
         # never abandoned: past the ceiling it is logged (WARNING, then ERROR) and surfaced while the host
         # waits. context_hard_ceiling_seconds: opt-in limit prompt reading can't extend (0 = off).
         "context_total_ceiling_seconds": 600, "context_hard_ceiling_seconds": 0,
+        # Automatic Hermes backup of eligible OpenAI-native compaction: hard pre-commit budget,
+        # including prep/chunks/retries. Never extended by reasoning, whitespace or prompt reading.
+        # Positive finite seconds; shorter host ceilings win. Manual force=True keeps ordinary budgets.
+        "native_backup_timeout_seconds": 120,
         # Non-system head messages always kept verbatim, in ADDITION to the (always protected)
         # system prompt. 0 = pin nothing but system prompt + summary + tail.
         "protect_first_n": 3,

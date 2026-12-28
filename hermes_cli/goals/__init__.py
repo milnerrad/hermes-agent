@@ -38,6 +38,7 @@ from hermes_cli.goals.manager import (
     load_goal,
     migrate_goal_to_session,
     parse_contract,
+    pause_refused_worker_wait,
     run_gate,
     save_goal,
 )
@@ -71,6 +72,7 @@ __all__ = [
     "load_goal",
     "migrate_goal_to_session",
     "parse_contract",
+    "pause_refused_worker_wait",
     "run_gate",
     "run_kanban_goal_loop",
     "save_goal",

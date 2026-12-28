@@ -195,22 +195,22 @@ class _Recovery(OverflowVerdict):
     def compress(
         self, request_tokens: int, _retry: TurnRetryState, *, fail_on_timeout: bool = False,
     ) -> Optional[OverflowVerdict]:
-        """One compression pass with the summary-failure cooldown bypassed (the
-        provider proved the request doesn't fit). Returns ``None`` when history was
-        compressed, or a soft-defer verdict when another path holds the compression
-        lock or a timed guard no-oped the pass: the attempt is refunded and the turn
-        ends WITHOUT ``compression_exhausted`` so the gateway does not auto-reset. With
-        ``fail_on_timeout`` a host timeout (recovery spent its wait budget with no
-        committed summary) ends the turn failed, since re-sending would hit the same
-        overflow. A Stop that arrived during the pass wins over every verdict here."""
+        """One compression pass: ordinary proven-overflow recovery can bypass the
+        summary cooldown; native backup must honor it. Lock/transient guards refund
+        the attempt and end without reset authority. Any host timeout is likewise
+        recoverable: do not re-send the unchanged rejected request or advertise
+        permanent exhaustion. ``fail_on_timeout`` is retained for caller compatibility.
+        """
         from agent.conversation_compression import conversation_history_after_compression
         from agent.conversation_loop import _COMPRESSION_TIMEOUT_FINAL_RESPONSE, _compression_deferred_result
 
         agent = self.agent
+        from agent.native_backup_timeout import is_native_backup_route
+        native_backup = is_native_backup_route(agent)
         before = self.messages
         self.messages, self.active_system_prompt = agent._compress_context(
             before, self.system_message, approx_tokens=request_tokens,
-            task_id=self.effective_task_id, bypass_cooldown=True, trigger="overflow",
+            task_id=self.effective_task_id, bypass_cooldown=not native_backup, trigger="overflow",
             overflow_reason=self.overflow_reason,
         )
         if is_interrupt_requested(agent):
@@ -232,9 +232,12 @@ class _Recovery(OverflowVerdict):
             self.compression_attempts -= 1
             agent._persist_session(self.messages, self.conversation_history if same else self.messages)
             return self.done("return", deferred)
-        if fail_on_timeout and context_compression_timed_out(agent):
+        if context_compression_timed_out(agent):
+            # No committed summary means no evidence of permanent exhaustion.
+            # End even 413 recovery here: do not resend the unchanged rejected request.
             return self.fail_turn(
-                _COMPRESSION_TIMEOUT_FINAL_RESPONSE, turn_exit_reason="context_compression_timeout"
+                _COMPRESSION_TIMEOUT_FINAL_RESPONSE, turn_exit_reason="context_compression_timeout",
+                compression_exhausted=False, reason="context_compression_timeout", retryable=True,
             )
         self.conversation_history = conversation_history_after_compression(
             agent, self.messages, self.conversation_history
@@ -248,10 +251,12 @@ class _Recovery(OverflowVerdict):
         token-budget errors). Same-message-count compression (tool-result pruning,
         in-place summarization) can shrink the request, so re-estimate rather than trust
         the array length. Returns ``(deferred_verdict, shrank, new_tokens)``."""
-        from agent.model_metadata import estimate_messages_tokens_rough
-
+        from agent.codex_responses_adapter import native_responses_owns_automatic_compaction
         original_len = len(self.messages)
-        original_tokens = estimate_messages_tokens_rough(self.messages)
+        original_tokens = self.request_tokens()
+        projected = native_responses_owns_automatic_compaction(self.agent) or (
+            getattr(self.agent, "_request_pressure_anchored", False) is True
+        )
         deferred = self.compress(request_tokens, _retry, fail_on_timeout=fail_on_timeout)
         if deferred is not None:
             return deferred, False, original_tokens
@@ -264,20 +269,24 @@ class _Recovery(OverflowVerdict):
         # Re-estimate tokens after compression. Same-message-count compression (tool-result pruning,
         # in-place summarization) can materially reduce request size without reducing the message array.
         # (#39550)
-        new_tokens = estimate_messages_tokens_rough(messages)
+        new_tokens = self.request_tokens()
         shrank_tokens = new_tokens > 0 and new_tokens < original_tokens * 0.95
         if len(messages) < original_len:
             self.agent._buffer_diagnostic_status(COMPRESSION_RETRY_MESSAGES_STATUS_TEMPLATE.format(before=original_len, after=len(messages)))
         elif shrank_tokens:
             self.agent._buffer_diagnostic_status(COMPRESSION_RETRY_TOKENS_STATUS_TEMPLATE.format(before=original_tokens, after=new_tokens))
-        return None, len(messages) < original_len or shrank_tokens, new_tokens
+        # Fewer archive rows alone need not shrink a checkpoint-pruned request.
+        return None, shrank_tokens or (not projected and len(messages) < original_len), new_tokens
 
     def request_tokens(self) -> int:
-        """Overhead-aware request size (msgs + tools + system) so LCM forced-overflow
-        recovery arms on the TRUE request, not the tool-blind message count."""
-        from agent.model_metadata import estimate_request_tokens_rough
+        """Same usage-anchored/native-projected pressure as turn admission.
 
-        return estimate_request_tokens_rough(self.api_messages, tools=self.agent.tools or None)
+        Price current canonical messages (not the stale pre-compression API copy).
+        The system prompt and tool schemas are included once by the shared helper.
+        """
+        from agent.turn_context import _preflight_request_tokens
+
+        return _preflight_request_tokens(self.agent, self.messages, self.active_system_prompt or "")
 
 
 _MAX_413_IMAGE_SHRINK_ATTEMPTS = 2

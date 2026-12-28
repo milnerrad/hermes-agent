@@ -24,7 +24,7 @@ import logging
 import os
 import time
 from collections import OrderedDict
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Any, Optional
 
 from agent.lsp import eventlog, noise, sync_diagnostics
@@ -55,6 +55,7 @@ class CheckResult:
     # Undelivered older notes this check took over and did not settle (no verdict): the caller queues
     # them again.  Empty whenever there is a verdict (it was diffed against the oldest baseline).
     carry: tuple = ()
+    incomplete: bool = False  # a previous verdict was retained after this check failed
 
 
 @dataclass
@@ -63,6 +64,7 @@ class _Inflight:
     baseline_text: Optional[str]
     carry: tuple
     superseded: bool = False
+    previous: Optional[_Inflight] = None  # same-owner chain survives a cancelled intermediate task
 
 
 class EditChecks:
@@ -122,8 +124,52 @@ def start(svc: LSPService, path: str, *, server: ServerDef, pre_text: Optional[s
         checks.newest[abs_path] = post_text
     else:
         checks.newest.pop(abs_path, None)
-    return safe_schedule_threadsafe(
+    settlement_timeout = max(5.0, min(15.0, svc._wait_budget(abs_path, server)))
+    future = safe_schedule_threadsafe(
         _serialized(svc, abs_path, server, pre_text, post_text, owner, tuple(carry)), loop)
+    if future is not None:
+        setattr(future, "lsp_settlement_timeout", settlement_timeout)
+    return future
+
+
+async def _inherited_verdict(previous: Optional[_Inflight]) -> Optional[CheckResult]:
+    """A cancelled replacement cannot sever a newer same-owner check's inherited verdict."""
+    while previous is not None:
+        if not previous.task.done():
+            await asyncio.wait({previous.task})
+        if not previous.task.cancelled() and previous.task.exception() is None:
+            result = previous.task.result()
+            if result.diagnostics is not None:
+                return result  # [] is a real correction, never resurrect an older error
+        previous = previous.previous
+    return None
+
+
+def _return_predecessor_ownership(checks: EditChecks, me: _Inflight, previous: Optional[_Inflight],
+                                  owner: Optional[str], abs_path: str) -> None:
+    """Cancel only this edit, not its owner's unfinished or already suppressed predecessor."""
+    if not owner or me.superseded:
+        return  # a live successor owns the chain and will walk through this cancelled task
+    while previous is not None:
+        if not previous.task.done():
+            previous.superseded = False
+            if checks.inflight.get((owner, abs_path)) is me:
+                checks.inflight[(owner, abs_path)] = previous
+            if checks.tail.get(abs_path) is me:
+                checks.tail[abs_path] = previous
+            return  # its original callback will deliver exactly once
+        if not previous.task.cancelled() and previous.task.exception() is None:
+            result = previous.task.result()
+            if result.diagnostics is not None:
+                # Its callback already suppressed this superseded result. Project a copy, never
+                # mutate the result another successor/callback can still observe.
+                if result.diagnostics:
+                    from agent.lsp.check import _queue_late_verdict
+                    future = concurrent.futures.Future()
+                    future.set_result(replace(result, superseded=False, incomplete=True))
+                    _queue_late_verdict(owner, abs_path, future, (), result.baseline_text)
+                return
+        previous = previous.previous
 
 
 async def _serialized(svc: LSPService, abs_path: str, server: ServerDef, pre_text: Optional[str],
@@ -143,7 +189,7 @@ async def _serialized(svc: LSPService, abs_path: str, server: ServerDef, pre_tex
         prev = None
     current = asyncio.current_task()
     assert current is not None
-    me = _Inflight(current, baseline_text, carry)
+    me = _Inflight(current, baseline_text, carry, previous=prev)
     checks.tail[abs_path] = me
     if owner:
         checks.inflight[(owner, abs_path)] = me
@@ -152,10 +198,7 @@ async def _serialized(svc: LSPService, abs_path: str, server: ServerDef, pre_tex
         waits = {t.task for t in (prev, tail) if t is not None}
         if waits:
             await asyncio.wait(waits)
-        if prev is not None and not prev.task.cancelled() and prev.task.exception() is None:
-            prev_result = prev.task.result()
-            if prev_result.diagnostics is None:
-                prev_result = None
+        prev_result = await _inherited_verdict(prev)
         if me.superseded:
             # A newer edit by this session queued behind us: it checks the newest bytes against our
             # baseline and owns our carried notes, so our own round trip would only delay it.
@@ -163,25 +206,37 @@ async def _serialized(svc: LSPService, abs_path: str, server: ServerDef, pre_tex
                                prev_result.baseline_text if prev_result else baseline_text, True)
         used: list[Optional[ServerDef]] = [server]  # the server serving this check: a failure marks it, not a fallback
         budget = svc._wait_budget(abs_path, server)
+        epoch = svc._begin_edit_diagnostics(abs_path, server)
+        if epoch is None:
+            if prev_result is not None:
+                return CheckResult(prev_result.diagnostics, prev_result.baseline_text, incomplete=True)
+            return CheckResult(None, baseline_text, carry=carry)
         try:
             diags = await asyncio.wait_for(_check(svc, abs_path, baseline_text, post_text, budget, used),
                                            timeout=2 * budget + _SPAWN_CEILING)
         except asyncio.CancelledError:
+            svc._finish_edit_diagnostics(epoch, False)
             raise
         except Exception as e:  # timeout / dead server: the pair is marked broken
             logger.debug("LSP edit check failed for %s", abs_path, exc_info=True)
             await svc._mark_broken_for_file_async(abs_path, e, used[0])
             diags = None
+        # No client, or the fallback checked instead: release the original claim
+        # without penalizing an unavailable server as a live-but-slow one.
+        svc._finish_edit_diagnostics(epoch, used[0] is not server or diags is not None)
         if diags is not None:
             result = CheckResult(diags, baseline_text)
         elif prev_result is not None:
-            result = CheckResult(prev_result.diagnostics, prev_result.baseline_text)
+            result = CheckResult(prev_result.diagnostics, prev_result.baseline_text, incomplete=True)
         else:
             result = CheckResult(None, baseline_text, carry=carry)
         result.superseded = me.superseded
         if me.superseded:
             result.carry = ()  # the newer check took them over
         return result
+    except asyncio.CancelledError:
+        _return_predecessor_ownership(checks, me, prev, owner, abs_path)
+        raise
     finally:
         if checks.tail.get(abs_path) is me:
             del checks.tail[abs_path]
@@ -198,10 +253,29 @@ async def _check(svc: LSPService, abs_path: str, baseline_text: Optional[str], p
     the pre-existing ones.  The server is left holding the file's current disk content afterwards.
     A clean edit costs one round trip, and push-only servers answer the baseline fast in the common
     case (errors -> fewer errors is a change they publish)."""
-    client, srv = await svc._client_for(abs_path, used[0])
-    used[0] = srv  # a failure from here on is this server's
+    requested = used[0]
+    client, srv = await svc._client_for(abs_path, requested)
     if client is None or srv is None:
+        used[0] = None
         return None
+    used[0] = srv  # a failure from here on is this server's
+    if srv is requested:
+        return await _diagnose(svc, client, srv, abs_path, baseline_text, post_text, budget)
+    # A failed spawn selected a later candidate. Its cooldown and cached baselines
+    # belong to that server, not the server chosen before starting the check.
+    epoch = svc._begin_edit_diagnostics(abs_path, srv)
+    if epoch is None:
+        return None
+    result = None
+    try:
+        result = await _diagnose(svc, client, srv, abs_path, baseline_text, post_text, budget)
+        return result
+    finally:
+        svc._finish_edit_diagnostics(epoch, result is not None)
+
+
+async def _diagnose(svc: LSPService, client: Any, srv: ServerDef, abs_path: str,
+                    baseline_text: Optional[str], post_text: Optional[str], budget: float) -> Optional[_Diags]:
     server_id = srv.server_id
     language_id = language_id_for(abs_path, srv)
     checks: EditChecks = svc._edit_checks

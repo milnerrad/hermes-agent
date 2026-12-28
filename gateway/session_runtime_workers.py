@@ -244,7 +244,7 @@ def track_mutation(authority, operation):
     return task
 
 
-async def tracked_write(authority, write, then=None, *, ordered=False, after=None, refused=None, runner=None):
+async def tracked_write(authority, write, then=None, *, ordered=False, after=None, refused=None, runner=None, before=None):
     """Run a synchronous ledger write (``write()``) in a worker thread, off the owner loop.
 
     A held SQLite writer (``_WRITE_PATIENCE_S``) must not freeze every session, timer, socket,
@@ -252,7 +252,8 @@ async def tracked_write(authority, write, then=None, *, ordered=False, after=Non
     coroutine: publication, scheduling, the claim's execution stamp) are one task tracked like ``track_mutation``, so
     retirement joins it, and shielded, so a cancelled caller cannot separate a commit from it.
     ``ordered`` writes (admissions) commit in call order, as they did on the loop: worker threads
-    alone would let a later input take an earlier FIFO position.
+    alone would let a later input take an earlier FIFO position. ``before()`` is an optional async
+    precondition, evaluated in the same write slot: a false result skips the write and returns None.
 
     ``after(result)`` (an admission's drain scheduling) runs in the CALLER's own step once the
     write returns, as it did when admission was synchronous: the caller registers its delivery
@@ -269,12 +270,17 @@ async def tracked_write(authority, write, then=None, *, ordered=False, after=Non
     hop = asyncio.to_thread if runner is None else runner
 
     async def run():
+        async def checked_write():
+            if before is not None and not await before():
+                return None
+            return await hop(write)
+
         try:
             if ordered:
                 async with order:
-                    result = await hop(write)
+                    result = await checked_write()
             else:
-                result = await hop(write)
+                result = await checked_write()
         except Exception as exc:  # health: allow BLE001 -- not swallowed: re-raised after the hook
             if refused is not None and asyncio.iscoroutine(handled := refused(exc)):
                 await handled

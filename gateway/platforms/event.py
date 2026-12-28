@@ -203,6 +203,9 @@ class MessageEvent:
     _restored_native_input: bool = field(default=False, init=False, repr=False, compare=False)
     # Run-owned final presentation snapshot; never deserialized from ingress metadata.
     _notification_reply_muted: Optional[bool] = field(default=None, init=False, repr=False, compare=False)
+    # Private scheduler pins; never accepted from a native/client envelope.
+    _goal_continuation_pin: Optional[tuple[str, ...]] = field(default=None, init=False, repr=False, compare=False)
+    _goal_judged_session_id: Optional[str] = field(default=None, init=False, repr=False, compare=False)
     # The producer of this turn's input when Hermes produced it itself (``TURN_ORIGINS``), set by that
     # producer (``set_turn_origin``) and carried by its committed admission; never ingress metadata.
     _turn_origin: Optional[str] = field(default=None, init=False, repr=False, compare=False)

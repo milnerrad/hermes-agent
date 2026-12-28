@@ -53,12 +53,15 @@ _HOOK_TIMEOUT_BOUNDED_HOOKS: set[str] = {
     "pre_command",
     # Fires inside the compression commit window (lease held): a hung plugin must not wedge the session.
     "post_compaction",
+    # The compression caller also supplies a mandatory shared deadline before admission.
+    "recover_pruned_context",
 }
 # Hooks whose calls are told apart by another payload field: one session's commands are one
 # sequence, so a still-running callback skips that session's next command, not another session's.
 _HOOK_CALL_IDENTITY_FIELDS: dict[str, tuple[str, ...]] = {
     "pre_background_review": ("session_id",),
     "pre_command": ("session_key",), "post_compaction": ("session_id",), "on_session_open": ("session_id",),
+    "recover_pruned_context": ("session_id",),
 }
 
 # Policy hooks: timeout / still-running must fail closed (block the tool).
@@ -401,7 +404,19 @@ class PluginDispatchMixin:
             )
         return _PRE_TOOL_CALL_TIMEOUT_BLOCK_MESSAGE
 
-    def _run_hook_callbacks(self, delivery: Delivery, failed: Optional[list] = None) -> list[Any]:
+    def recover_pruned_context(self, session_id: str, history: list, *, deadline_monotonic: float) -> list[Any]:
+        """Collect optional recovery directives under one deadline, not one per subscriber."""
+        hook_name = "recover_pruned_context"
+        callbacks = self.iter_hook_callbacks(hook_name)
+        if not callbacks:
+            return []
+        return self._run_hook_callbacks(Delivery(hook_name, callbacks, {
+            "session_id": session_id, "conversation_history": history,
+            "telemetry_schema_version": OBSERVER_SCHEMA_VERSION,
+        }), deadline_monotonic=deadline_monotonic)
+
+    def _run_hook_callbacks(self, delivery: Delivery, failed: Optional[list] = None, *,
+                            deadline_monotonic: float | None = None) -> list[Any]:
         """Collect results in registration order and report raised or timed out callbacks."""
         from hermes_cli.plugins import _resolve_hook_callback_timeout
         hook_name = delivery.name
@@ -411,8 +426,23 @@ class PluginDispatchMixin:
         for cb, kwargs in delivery.calls():
             fail_closed = _fails_closed(hook_name, cb)
             try:
-                if use_timeout:
-                    ret = self._run_hook_callback_bounded(hook_name, cb, kwargs, timeout)
+                if deadline_monotonic is not None:
+                    if time.monotonic() >= deadline_monotonic:
+                        break
+                    # An abandoned subscriber may still mutate its argument. Never share even
+                    # nested transcript fields with the caller or the next subscriber.
+                    payload = copy.deepcopy(kwargs)
+                    remaining = deadline_monotonic - time.monotonic()
+                    if remaining <= 0:
+                        break
+                    # Zero only opts out of the general callback limit, not this caller's deadline.
+                    limit = min(timeout, remaining) if timeout > 0 else remaining
+                else:
+                    payload, limit = kwargs, timeout
+                if use_timeout or deadline_monotonic is not None:
+                    ret = self._run_hook_callback_bounded(hook_name, cb, payload, limit)
+                    if deadline_monotonic is not None and time.monotonic() >= deadline_monotonic:
+                        break
                     if ret is _HOOK_SKIPPED:
                         if failed is not None:
                             failed.append(cb)

@@ -8,6 +8,7 @@ import logging
 import threading
 from typing import Any, Literal, NamedTuple, Optional
 
+from agent.image_steering import ImageSteer, join_steers
 from agent.interrupt_compat import request_hard_interrupt
 from tools.context import request_yield as _request_yield
 from tools.context import set_interrupt as _set_interrupt
@@ -178,7 +179,7 @@ def _steer_parts(agent) -> list:
 
 def _set_steer_parts(agent, parts: list) -> None:
     agent._pending_steer_parts = parts
-    agent._pending_steer = "\n".join(part.text for part in parts) or None
+    agent._pending_steer = join_steers(part.text for part in parts) or None
 
 
 def last_drained_steer_parts(agent, steer_text: str) -> list:
@@ -201,7 +202,7 @@ def begin_turn_steering(agent) -> None:
 
 
 def _redirect_text(parts: list[SteerPart]) -> Optional[str]:
-    return "\n\n[Additional user correction]\n".join(part.text for part in parts) or None
+    return join_steers((part.text for part in parts), "\n\n[Additional user correction]\n") or None
 
 
 def _steer_fates(agent) -> dict:
@@ -429,8 +430,13 @@ def requeue_drained_steer(agent, steer_text: str) -> None:
     """Put drained steer text back (nothing took it). When it is the last drain's text, its parts go back
     with their tickets, so a transfer in it reads unconsumed again."""
     with _ic_lock(agent, "_pending_steer_lock"):
-        drained, parts = vars(agent).pop("_steer_last_drain", (None, None))
-        if drained != steer_text or not parts:
+        # A redirect that lost vision after admission also comes through here. Match
+        # that envelope by identity: equal captions need not carry the same images.
+        redirect = vars(agent).get("_redirect_last_drain", (None, None))[0]
+        slot = ("_redirect_last_drain" if isinstance(steer_text, ImageSteer) and redirect is steer_text
+                else "_steer_last_drain")
+        drained, parts = vars(agent).pop(slot, (None, None))
+        if drained != steer_text or not parts or (isinstance(steer_text, ImageSteer) and drained is not steer_text):
             parts = [SteerPart(None, steer_text)]
         for part in parts:
             _steer_fates(agent).pop(part.ticket, None)
@@ -650,6 +656,8 @@ class InterruptControlMixin:
         ticketed transfers buffered for their owner's ``withdraw_steer``."""
         with _ic_lock(self, "_pending_redirect_lock"):
             user_stop = is_user_stop(self)
+            if not user_stop:
+                self._preserve_image_redirect_locked()
             leftover = None if user_stop else self._drain_leftover_steer()
             _reset_interrupt_flags(self, preserve_redirect=False)
             # Inside the lock: a later Stop re-signals the tool threads only after this clear.
@@ -675,6 +683,22 @@ class InterruptControlMixin:
         # The turn no longer ran on its own (first-task-done detection reads this off the result).
         self._turn_user_intervened = True
         return True
+
+    def steer_images(self, text: ImageSteer) -> bool:
+        """Buffer native images without aborting the active model request."""
+        if (not isinstance(text, ImageSteer)
+                or self.api_mode not in ("chat_completions", "codex_responses")
+                or self._model_supports_vision() is not True):
+            return False
+        return self.steer(text)
+
+    def redirect_images(self, text: ImageSteer) -> bool:
+        """Native image correction on the ordinary loop; unsupported runtimes must queue it."""
+        if (not isinstance(text, ImageSteer)
+                or self.api_mode not in ("chat_completions", "codex_responses")
+                or self._model_supports_vision() is not True):
+            return False
+        return self.redirect(text)
 
     def redirect(self, text: str, *, ticket=None, voice: Optional[str] = None,
                  submission: Optional[str] = None) -> bool:
@@ -797,16 +821,31 @@ class InterruptControlMixin:
             self._steer_last_drain = (text, parts)  # requeue_drained_steer restores its tickets
         return text
 
+    def _preserve_image_redirect_locked(self) -> None:
+        """A fatal exit can precede materialization. Keep ticket/voice identity as well as pixels.
+        Caller holds the non-reentrant redirect lock; lock order is redirect then steer."""
+        redirect = vars(self).get("_pending_redirect")
+        if isinstance(redirect, ImageSteer):
+            parts = vars(self).pop("_pending_redirect_parts", None) or [SteerPart(None, redirect)]
+            with _ic_lock(self, "_pending_steer_lock"):
+                _set_steer_parts(self, _steer_parts(self) + parts)
+            self._pending_redirect = None
+
     def _drain_leftover_steer(self) -> Optional[str]:
         """The turn finalizer's drain: return and clear the ticketless steers (they become the next user
         turn) and keep each ticketed one buffered. A transfer is never a follow-up a restart may discard:
         settlement withdraws it and its admission goes back to its own queue place."""
+        # Direct drains outside settlement can also precede redirect materialization.
+        # Settlement already moved it while holding the lock; never reacquire it there.
+        if isinstance(vars(self).get("_pending_redirect"), ImageSteer):
+            with _ic_lock(self, "_pending_redirect_lock"):
+                self._preserve_image_redirect_locked()
         with _ic_lock(self, "_pending_steer_lock"):
             parts = _steer_parts(self)
             _set_steer_parts(self, [part for part in parts if part.ticket is not None])
         leftover = [part for part in parts if part.ticket is None]
         self._steer_leftover_voices = [part.voice for part in leftover]  # voice_turn_route.note_leftover_aside
-        text = "\n".join(part.text for part in leftover) or None
+        text = join_steers(part.text for part in leftover) or None
         if text:  # an empty drain after it must not unname the hand-back
             self._steer_leftover_named = (text.strip(), _submission_metadata(leftover))
         return text

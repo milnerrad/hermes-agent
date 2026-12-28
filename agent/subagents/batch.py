@@ -72,6 +72,8 @@ class _Batch:
     waves: Optional[WaveGate] = None
     # Optional dispatch-receipt admission handle; notified once a unit is positively submitted.
     admission: Any = None
+    # Only detached gateway units can owe a later update; joined results already reach the parent.
+    owed_update: bool = False
 
     @property
     def unit_key(self) -> tuple:
@@ -654,7 +656,7 @@ def _unit_fields(unit: _Batch, unit_id: Optional[str], call_task_indexes: Option
         # creds["model"] is None when delegation.model is blank (children inherit): report what the child runs on.
         model=unit.creds["model"] or next(
             (getattr(c, "model", None) for c in child_agents if getattr(c, "model", None)), None),
-        interrupt_fn=_interrupt, delegation_id=unit_id,
+        interrupt_fn=_interrupt, delegation_id=unit_id, owed_update=unit.owed_update,
         never_started=partial(_never_started_unit, unit),  # a waited start the scheduler refused
         # Bound to the dispatcher's context: a released child hands its durable claim back to this profile's store.
         abandon_fn=(lambda: abandon_context.run(_abandon_unit, unit)) if abandon_context is not None else None,

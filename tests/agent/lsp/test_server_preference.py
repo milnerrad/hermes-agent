@@ -134,3 +134,29 @@ def test_a_command_probe_that_raises_hands_the_file_to_the_next_server(repo, mon
         assert len(warnings) == 1 and "OSError: disk went away" in warnings[0] and "not found" not in warnings[0]
     finally:
         svc.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_fallback_timeout_belongs_only_to_the_server_that_checked(repo, monkeypatch):
+    from unittest.mock import AsyncMock
+    from agent.lsp import edit_check
+
+    svc = _service()
+    path = str(repo / "app.py")
+    primary, fallback = servers.SERVERS
+    monkeypatch.setattr(svc, "_client_for", AsyncMock(return_value=(object(), fallback)))
+    diagnose = AsyncMock(side_effect=[None, []])
+    monkeypatch.setattr(edit_check, "_diagnose", diagnose)
+
+    async def run():
+        return await edit_check._serialized(svc, path, primary, None, "x", "editor", ())
+
+    assert (await run()).diagnostics is None
+    key = (fallback.server_id, str(repo))
+    assert set(svc._diagnostics_degraded_until) == {key}
+    assert (await run()).diagnostics is None
+    assert diagnose.await_count == 1 and diagnose.await_args.args[2] is fallback
+    svc._diagnostics_degraded_until[key] = 0.0
+    assert (await run()).diagnostics == []
+    assert diagnose.await_count == 2
+    assert not svc._diagnostics_degraded_until and not svc._diagnostics_probe_inflight

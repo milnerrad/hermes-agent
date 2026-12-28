@@ -80,6 +80,7 @@ def test_surface_goal_state_matches_cli(surface, command, monkeypatch):
             state = asdict(state)
             # Compare whether a resume happened, not its wall-clock instant across two runs.
             state['resumed_at'] = state['resumed_at'] > 0
+            assert len(state.pop('revision')) == 32  # per-write token, not surface semantics
             for key in ('created_at', 'updated_at', 'waiting_since'):
                 state.pop(key, None)
         snapshots.append(state)

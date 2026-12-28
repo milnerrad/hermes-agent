@@ -142,9 +142,15 @@ class GatewayInboundHooksMixin:
 
         Once per inbound message, at ingress (here, or ``admit_producer`` for webhook/relay), never
         while an admitted row EXECUTES: a messaging turn already passed it before its commit, and a
-        local CLI/TUI/Desktop turn never fired it on main, so a skip must not drop committed input."""
+        local CLI/TUI/Desktop turn never fired it on main, so a skip must not drop committed input.
+        Exception: directly admitted messaging goal wakes have not passed dispatch yet."""
         from gateway.session_ingress import executing_admission
-        if executing_admission.get():
+        # A claimed messaging goal wake was admitted directly, without this ingress hook.
+        # Its single execution is the former adapter dispatch point. Other admitted rows
+        # have already passed their applicable hooks, or never had messaging ingress.
+        goal_dispatch = (executing_admission.get() and not event.internal and
+                         isinstance(getattr(event, "_goal_continuation_pin", None), tuple))
+        if executing_admission.get() and not goal_dispatch:
             return event
         try:
             from hermes_cli.lifecycle import ainvoke_hook as _ainvoke_hook
@@ -172,9 +178,10 @@ class GatewayInboundHooksMixin:
                 _new_text = _result.get("text")
                 if isinstance(_new_text, str):
                     from gateway.session_ingress_context import carry_callback
-                    if getattr(event, '_busy_observed', False):
+                    if goal_dispatch or getattr(event, '_busy_observed', False):
                         # Its observer closes the hooks using this exact event. Replacing it loses
                         # the process-local admission handle assigned after this hook returns.
+                        # A claimed goal wake likewise must retain its private revision pin.
                         _carry_replied_voice_answer(event, event, _new_text)
                         event.text = _new_text
                     else:

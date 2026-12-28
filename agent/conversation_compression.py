@@ -441,6 +441,7 @@ class CompressionCommitFence:
         self._progress_observed = False
         self._deadline: float | None = None
         self._hard_deadline: float | None = None
+        self._native_backup = False
         self._retain_cancelled_lock_until_worker_done = False
         # Set once the active-row watermark is captured: later rows survive as tail, so hosts may keep admission.
         self._commit_watermark_fenced = False
@@ -464,17 +465,34 @@ class CompressionCommitFence:
     def cap_deadline_monotonic(self, hard_deadline: float | None) -> None:
         """Outer limit (``context_hard_ceiling_seconds``) that no arm or prompt-reading extension passes."""
         with self._lock:
-            self._hard_deadline = hard_deadline
+            if hard_deadline is not None:
+                self._hard_deadline = self._capped(hard_deadline)
             self._deadline = None if self._deadline is None else self._capped(self._deadline)
 
     def _capped(self, deadline: float) -> float:
         return deadline if self._hard_deadline is None else min(deadline, self._hard_deadline)
 
+    @property
+    def hard_deadline_monotonic(self) -> float | None:
+        # Like deadline_monotonic, host reads must never block behind an admitted commit.
+        return self._hard_deadline
+
+    @property
+    def native_backup(self) -> bool:
+        return self._native_backup
+
+    def limit_precommit_deadline(self, seconds: float) -> None:
+        """A native backup shares the earlier host deadline and never earns extra time."""
+        with self._lock:
+            deadline = self._capped(time.monotonic() + max(0.0, float(seconds)))
+            self._native_backup = True
+            self._hard_deadline = self._deadline = min(deadline, self._deadline or deadline)
+
     def extend_deadline(self, seconds: float) -> bool:
         """Push the armed deadline back by *seconds* (time llama-server spent reading the prompt). A cancelled
         attempt or a passed deadline stays final, so a late progress chunk can't revive it; while a commit or a
         cancellation holds the lock there is nothing to extend."""
-        if seconds <= 0 or not self._lock.acquire(blocking=False):
+        if self._native_backup or seconds <= 0 or not self._lock.acquire(blocking=False):
             return False
         try:
             alive = self._deadline is not None and not self.deadline_exceeded and not self.is_cancelled
@@ -502,7 +520,9 @@ class CompressionCommitFence:
     @property
     def deadline_monotonic(self) -> float | None:
         """Live absolute deadline, including prompt reading and loopback suspend credit."""
-        return None if self._deadline is None else self._deadline + self.clock.credit()
+        if self._deadline is None or self._native_backup:
+            return self._deadline
+        return self._deadline + self.clock.credit()
 
     def seconds_since_progress(self) -> float:
         """Seconds since the worker last reported forward progress."""
@@ -1162,6 +1182,8 @@ def run_compress_context_with_progress_timeout(
     fence = fence if fence is not None else CompressionCommitFence()
     fence.cap_deadline_monotonic(hard_deadline_monotonic)
     fence.set_precommit_deadline_monotonic(precommit_deadline_monotonic)
+    # Native backup cancellation preserves history: no new model call or deterministic discard.
+    stall_fallback = stall_fallback and not fence.native_backup
     # Read BEFORE this attempt runs: the host's ``stalled`` record and the cancelled worker's
     # ``stall_interrupted`` record both land during the unwind below, and this stall must not count as
     # One prior timeout-class failure = the route already burned a full idle window. An over-window request
@@ -1262,7 +1284,9 @@ def run_compress_context_with_progress_timeout(
             # observe it, unwind, and return the unchanged snapshot just BEFORE future.result() times out.
             # Treat that settled no-op exactly like the host-side stall path; otherwise whether the
             # deterministic fallback runs depends on a thread-scheduling race at the deadline.
-            if stall_fallback and fence.deadline_exceeded and _is_unchanged_snapshot(result):
+            # Timeout recognition is independent of permission to use fallback.
+            # Native backup suppresses replacement attempts, not its timeout outcome.
+            if (stall_fallback or fence.native_backup) and fence.deadline_exceeded and _is_unchanged_snapshot(result):
                 if on_timeout_cause is not None:
                     with _swallow('compress_context timeout-cause callback failed', exc_info=True):
                         on_timeout_cause(True, fence.progress_observed)
@@ -1298,7 +1322,7 @@ def run_compress_context_with_progress_timeout(
             # stall-fallback ladder entirely (the over-window first-stall test then flakes).  The worker is
             # settled and its lease is free at this point, so retry exactly as the pre-commit cancel path
             # does.  A real compression result remains authoritative and returns immediately.
-            if stall_fallback and _is_unchanged_snapshot(result):
+            if (stall_fallback or fence.native_backup) and _is_unchanged_snapshot(result):
                 return _recover_from_stall()
             return result
 
@@ -2854,6 +2878,60 @@ def _run_summary_dispatch(
     return compressed
 
 
+_PRUNED_CONTEXT_RECOVERY_SECONDS = 1.0
+
+
+def _recover_pruned_context(
+    agent: Any, messages: list[dict[str, Any]], *, commit_fence: Optional[CompressionCommitFence] = None,
+) -> None:
+    """Opt-in recovery on the candidate, before the non-abandonable commit fence.
+
+    Only recovery subscribers run (never turn-start policy/recall hooks). A
+    subscriber identifies a compression carrier and returns bounded context;
+    append bounded canonical content without changing roles or the system prompt.
+    No current user row is required. Ordinary requests never call this hook.
+    """
+    if getattr(agent, "_persist_disabled", False) or (commit_fence is not None and commit_fence.is_cancelled):
+        return
+    try:
+        from hermes_cli.plugins import recover_pruned_context
+        deadline = time.monotonic() + _PRUNED_CONTEXT_RECOVERY_SECONDS
+        fence_deadline = commit_fence.deadline_monotonic if commit_fence is not None else None
+        if fence_deadline is not None:
+            deadline = min(deadline, fence_deadline)
+        budget = 32_000
+        for result in recover_pruned_context(agent.session_id, messages, deadline_monotonic=deadline):
+            if not isinstance(result, dict):
+                continue
+            index, context = result.get("message_index"), result.get("context")
+            if (type(index) is not int or not 0 <= index < len(messages)
+                    or not isinstance(context, str) or not context.strip()
+                    or len(context) > budget):
+                continue
+            message = messages[index]
+            # Only compression carriers, never an ordinary human/assistant row.
+            if not (message.get("role") == "tool" or (
+                message.get("role") == "user" and message.get("_compressed_summary") is True
+            )) or not isinstance(message.get("content"), str):
+                continue
+            import hashlib
+            message["content"] += "\n\n" + context
+            message.pop("api_content", None)
+            metadata = message.get("display_metadata")
+            message["display_metadata"] = {
+                **(metadata if isinstance(metadata, dict) else {}),
+                # Compression rewrites invalidate this digest even if an engine
+                # copies stale metadata. It is integrity bookkeeping, not a
+                # user-text marker and never a provider field.
+                "pruned_context_recovery_sha256": hashlib.sha256(
+                    message["content"].encode("utf-8")
+                ).hexdigest(),
+            }
+            budget -= len(context)
+    except Exception:
+        logger.warning("pruned-context recovery hook failed", exc_info=True)
+
+
 def _fold_todo_snapshot(agent: Any, compressed: list) -> None:
     """Strip stale todo snapshots from ``compressed`` and fold the live one in (in place)."""
     todo_snapshot = agent._todo_store.format_for_injection()
@@ -4002,6 +4080,36 @@ def compress_context(
             # Engines may mutate their input in place; a refused candidate must not leak that mutation.
             _restore_messages_snapshot(messages, messages_before_compression)
             return messages, _existing_system_prompt(agent, system_message)
+        # Engines can return live rows in the retained tail. Detach those rows before the
+        # abandonable edits below; restoring the list cannot undo writes seen through a held
+        # row reference. Sequence repair can also mutate nested row bookkeeping.
+        live_row_ids = {id(row) for row in messages}
+        compressed = [
+            copy.deepcopy(row) if isinstance(row, dict) and id(row) in live_row_ids else row
+            for row in compressed
+        ]
+        # A just-delivered reply the engine folded away must stay live or the
+        # next render drops it from the surface (#118900). It runs FIRST: the
+        # todo fold rewrites the trailing user row, and both later passes place themselves around the tail, so the
+        # reply has to be back in its chronological slot before they look.
+        from agent.conversation_compression_reply_anchor import _ensure_compressed_keeps_last_assistant_reply
+
+        # `/compress here N` hands only the HEAD in as `messages` and carries the kept tail
+        # separately: the head's last assistant is an OLD reply the user explicitly asked to
+        # fold, not the just-delivered one (which lives in the verbatim tail), so the guard
+        # must not undo the compression it was asked for.
+        reinserted_reply = None if verbatim_tail else _ensure_compressed_keeps_last_assistant_reply(
+            messages, compressed, session_id=agent.session_id,
+        )
+        if reinserted_reply is not None:
+            logger.info(
+                "Compression: engine folded away the just-delivered assistant reply; reinserted it into the "
+                "active set (session=%s).", agent.session_id or "none",
+            )
+        _fold_todo_snapshot(agent, compressed)
+        compressed_user_turn_outcome = _ensure_compressed_has_user_turn(messages, compressed)
+        # Neither plugin discovery nor recovery callbacks may run behind the commit fence.
+        _recover_pruned_context(agent, compressed, commit_fence=commit_fence)
         if commit_fence is not None:
             _commit_fence_entered = commit_fence.begin_commit(_hard_cancel_event)
             if not _commit_fence_entered:
@@ -4023,26 +4131,6 @@ def compress_context(
                 return messages, _existing_sp
         committed_outcome = CompressionOutcome.committed(agent.context_compressor)
         _warn_summary_or_aux_fallback(agent)
-        # A just-delivered reply the engine folded away must stay live or the
-        # next render drops it from the surface (#118900). It runs FIRST: the
-        # todo fold rewrites the trailing user row, and both later passes place themselves around the tail, so the
-        # reply has to be back in its chronological slot before they look.
-        from agent.conversation_compression_reply_anchor import _ensure_compressed_keeps_last_assistant_reply
-
-        # `/compress here N` hands only the HEAD in as `messages` and carries the kept tail
-        # separately: the head's last assistant is an OLD reply the user explicitly asked to
-        # fold, not the just-delivered one (which lives in the verbatim tail), so the guard
-        # must not undo the compression it was asked for.
-        reinserted_reply = None if verbatim_tail else _ensure_compressed_keeps_last_assistant_reply(
-            messages, compressed, session_id=agent.session_id,
-        )
-        if reinserted_reply is not None:
-            logger.info(
-                "Compression: engine folded away the just-delivered assistant reply; reinserted it into the "
-                "active set (session=%s).", agent.session_id or "none",
-            )
-        _fold_todo_snapshot(agent, compressed)
-        compressed_user_turn_outcome = _ensure_compressed_has_user_turn(messages, compressed)
         # Admit BEFORE the rebuild: it reloads memory, tools and plugin sections, and a refusal persists none
         # of it, so the running prompt would change once and then revert when the session is reopened.
         compressed, tail_tagged_ids = _salvage_or_refuse_grown_transcript(

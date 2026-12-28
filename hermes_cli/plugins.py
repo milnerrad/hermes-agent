@@ -216,6 +216,9 @@ VALID_HOOKS: set[str] = {
     # Observer-first (#64204, #64182 rule 3); a directive-shaped return gets a debug log so future
     # block/rewrite adopters are discoverable once the middleware variant ships (#64231 taxonomy).
     "pre_command",
+    # Opt-in pre-commit compression recovery: return {context, message_index} for a pruned
+    # tool/summary carrier. 32k aggregate cap; content/metadata commit together.
+    "recover_pruned_context",
     "post_compaction",  # once per committed compaction on every path; observer (hooks.md, #118382)
     # post_curator_run: after a curator pass wrote logs/curator/<run>/ (run.json + REPORT.md). Kwargs:
     # run_dir, run_json_path, report_md_path, dry_run. Observer; returns ignored.
@@ -258,8 +261,8 @@ class LoadedPlugin:
 
 
 def _resolve_hook_callback_timeout() -> float:
-    """Effective hook-callback timeout from ``plugins.hook_callback_timeout`` (default 30s; ``<= 0``
-    disables the threaded path; clamped to ``_MAX_HOOK_CALLBACK_TIMEOUT_SECS``).
+    """Effective general callback timeout (default 30s; zero disables the general limit;
+    clamped to ``_MAX_HOOK_CALLBACK_TIMEOUT_SECS``). Recovery has its own deadline.
 
     ``invoke_hook`` calls this once per hook invocation; ``load_config_readonly()`` serves cache hits
     without ``_CONFIG_LOCK``, so this is a stat + dict lookup per call and needs no memo of its own.
@@ -1216,6 +1219,15 @@ def invoke_hook(hook_name: str, **kwargs: Any) -> list[Any]:
     callbacks registered by user plugins (tracking #64178).
     """
     return _delivery_manager().invoke_hook(hook_name, **kwargs)
+
+
+def recover_pruned_context(session_id: str, history: list, *, deadline_monotonic: float) -> list[Any]:
+    """Run only opt-in compression recovery subscribers, before commit admission."""
+    from agent.safe_worker_policy import safe_worker_enabled
+
+    if safe_worker_enabled():
+        return []
+    return _delivery_manager().recover_pruned_context(session_id, history, deadline_monotonic=deadline_monotonic)
 
 
 async def ainvoke_hook(hook_name: str, **kwargs: Any) -> list[Any]:

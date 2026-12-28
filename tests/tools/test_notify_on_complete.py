@@ -327,6 +327,7 @@ def _silent_bg_harness(monkeypatch, tmp_path):
 
     monkeypatch.setattr(terminal_tool_module, "_get_env_config", lambda: config)
     monkeypatch.setattr(terminal_tool_module, "_start_cleanup_thread", lambda: None)
+    monkeypatch.setattr(terminal_tool_module, "_create_configured_env", lambda *a, **kw: pytest.fail("real backend"))
     monkeypatch.setattr(terminal_tool_module, "_check_all_guards", lambda *_args, **_kwargs: {"approved": True})
     monkeypatch.setattr(process_registry_module.process_registry, "spawn_local", fake_spawn_local)
     monkeypatch.setitem(terminal_tool_module._active_environments, "default", dummy_env)
@@ -378,6 +379,124 @@ def test_background_with_notify_does_not_emit_hint(monkeypatch, tmp_path):
         f"Correct usage must not emit a hint, got: {result.get('hint')!r}"
     )
     assert result.get("notify_on_complete") is True
+
+
+@pytest.mark.parametrize(
+    ("notify_on_complete", "watch_patterns"),
+    [
+        (True, None),
+        (False, ["checks passed"]),
+        (True, ["checks passed"]),
+    ],
+)
+def test_delegated_child_suppresses_background_notifications(
+    monkeypatch, notify_on_complete, watch_patterns,
+):
+    """A child's completion must not wake or replace the parent gateway session."""
+    from types import SimpleNamespace
+
+    from agent.delegation_context import delegated_child_context
+    from tools import terminal_tool_background as background
+
+    process = SimpleNamespace(
+        id="proc_child_watch",
+        pid=4242,
+        notify_on_complete=False,
+        watcher_platform="telegram",
+        watcher_chat_id="chat-1",
+        watcher_user_id="user-1",
+        watcher_user_name="Darren",
+        watcher_thread_id="thread-1",
+        watcher_message_id="message-1",
+        watcher_interval=0,
+        parent_session_id="child-session",
+    )
+    from terminal_backends.process_registry import process_registry
+
+    def unexpected_arm(*args, **kwargs):
+        pytest.fail("delegated child armed delivery")
+
+    monkeypatch.setattr(process_registry, "arm_completion_notice", unexpected_arm)
+    monkeypatch.setattr(process_registry, "arm_heartbeat", unexpected_arm)
+    async_args = []
+    registered = []
+    monkeypatch.setattr(background, "_spawn", lambda *_args, **_kwargs: process)
+    monkeypatch.setattr(
+        background,
+        "_apply_async_support",
+        lambda _process, _result, notify, patterns: (
+            async_args.append((notify, patterns)) or (notify, patterns)
+        ),
+    )
+    monkeypatch.setattr(
+        background,
+        "_register_completion_watcher",
+        lambda *_args, **_kwargs: registered.append((_args, _kwargs)),
+    )
+
+    with delegated_child_context("child-session"):
+        result = json.loads(background.spawn_background_process(
+            command="run checks",
+            env=SimpleNamespace(),
+            env_type="local",
+            effective_task_id="child-task",
+            task_id="child-task",
+            session_key="parent-route",
+            workdir=None,
+            cwd="/tmp",
+            effective_pty=False,
+            notify_on_complete=notify_on_complete,
+            heartbeat_seconds=60 if notify_on_complete else 0,
+            watch_patterns=watch_patterns,
+            approval_note=None,
+            pty_disabled_reason=None,
+        ))
+
+    assert result.get("notify_on_complete") is False
+    assert "watch_patterns" not in result
+    assert "subagent_note" in result
+    if notify_on_complete:
+        assert "heartbeat_ignored" in result and "heartbeat_seconds" not in result
+    assert async_args == [(False, None)]
+    assert registered == []
+    assert process.notify_on_complete is False
+    assert not getattr(process, "watch_patterns", [])
+
+
+def test_delegated_child_cannot_yield_but_parent_can():
+    from agent.delegation_context import delegated_child_context
+    from tools.terminal_tool_background import yield_to_background_handler
+
+    args = dict(command="run checks", env_type="local", cwd="/tmp", effective_task_id="task",
+                task_id="task", session_key="parent-route")
+    with delegated_child_context("child-session"):
+        assert yield_to_background_handler(**args) is None
+    assert callable(yield_to_background_handler(**args))
+
+
+@pytest.mark.parametrize("finite", [True, False])
+def test_parent_completion_and_heartbeat_routing(monkeypatch, tmp_path, finite):
+    from gateway import session_context
+    from gateway.session_finite import finite_turn_scope, held_for_finite_turn
+    from terminal_backends.process_registry import process_registry
+
+    tt = _silent_bg_harness(monkeypatch, tmp_path)
+    monkeypatch.setattr(session_context, "async_delivery_supported", lambda: True)
+    armed = []
+    monkeypatch.setattr(process_registry, "arm_heartbeat", lambda proc, seconds: armed.append(proc.id) or seconds)
+    with finite_turn_scope(finite):
+        result = json.loads(tt.terminal_tool(command="run checks", background=True,
+                                             notify_on_complete=True, heartbeat=60))
+        assert result["notify_on_complete"] is True, result
+        sid = result["session_id"]
+        assert held_for_finite_turn(sid) is finite
+        if finite:
+            assert result["completion_delivery"] and result["heartbeat_ignored"]
+            assert not armed and "heartbeat_seconds" not in result
+        else:
+            assert armed == [sid] and result["heartbeat_seconds"] == 60
+            assert "completion_delivery" not in result
+    assert not held_for_finite_turn(sid)
 
 
 def test_foreground_command_does_not_emit_hint(monkeypatch, tmp_path):

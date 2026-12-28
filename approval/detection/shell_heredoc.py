@@ -14,6 +14,7 @@ Masked bodies keep their newline count (re.MULTILINE)."""
 from __future__ import annotations
 
 import re
+from collections.abc import Callable
 
 # Non-shell interpreters whose quoted heredoc bodies are data for THAT interpreter; optional
 # VAR=... assignments, ``env`` and a path prefix allowed. Narrow on purpose: unmatched = visible.
@@ -194,7 +195,8 @@ def _scan_heredoc_command_unit(command: str, start: int):
 
 def _heredoc_feeds_only_inert_owner(
         command: str, start: int, end: int, first_opener: int,
-        operators: list[tuple[int, str]], consumer_re: re.Pattern) -> bool:
+        operators: list[tuple[int, str]], consumer_re: re.Pattern,
+        receiver_is_inert: Callable[[str, str], bool] | None = None) -> bool:
     """Whether the simple command owning the line's first heredoc is an allowlisted consumer and
     everything after it on the line is ``|``-piped text filters. One pass over the operators."""
     before = [i + len(op) for i, op in operators if i < first_opener]
@@ -202,10 +204,14 @@ def _heredoc_feeds_only_inert_owner(
     if any(op not in ("|", "|&") for _i, op in after):
         return False
     bounds = [i for i, _op in after] + [end]
-    if not consumer_re.search(_mask_simple_quotes(command[before[-1] if before else start:bounds[0]])):
+    owner = command[before[-1] if before else start:bounds[0]]
+    if not consumer_re.search(_mask_simple_quotes(owner)):
         return False
-    return all(_PIPE_FILTER_RE.search(_mask_simple_quotes(command[i + len(op):bounds[k + 1]]))
-               for k, (i, op) in enumerate(after))
+    if not all(_PIPE_FILTER_RE.search(_mask_simple_quotes(command[i + len(op):bounds[k + 1]]))
+               for k, (i, op) in enumerate(after)):
+        return False
+    # A stricter caller can veto the actual owner, never substitute the final filter for it.
+    return receiver_is_inert is None or receiver_is_inert(command[:end], owner)
 
 
 def _find_heredoc_close(
@@ -284,7 +290,11 @@ def heredoc_body_spans(command: str) -> list[tuple[int, int]] | None:
 
 
 def _inert_heredoc_body_ranges(
-        command: str, consumer_re: re.Pattern = _INERT_HEREDOC_CONSUMER_RE) -> list[tuple[int, int]]:
+    command: str,
+    consumer_re: re.Pattern = _INERT_HEREDOC_CONSUMER_RE,
+    *,
+    receiver_is_inert: Callable[[str, str], bool] | None = None,
+) -> list[tuple[int, int]]:
     """``(start, end)`` of every provably inert body incl. its terminator line (see module
     docstring); empty when any ``<<`` is unknown or unterminated, so nothing is masked."""
     # Runs on every terminal call: skip the state machine when no '<<' exists; stop past the last.
@@ -317,7 +327,12 @@ def _inert_heredoc_body_ranges(
         if all(quoted for _delimiter, _strip_tabs, quoted, _opener in specs) and not any(
             marker in masked_opener for marker in ("$(", "`", "<(", ">(", "(", ")", "{", "}")
         ):
-            if _heredoc_feeds_only_inert_owner(command, command_start, command_end, specs[0][3], operators, consumer_re):
+            # The first owner's identity says nothing about a second heredoc on a filter.
+            if receiver_is_inert is not None and any(specs[0][3] < i < specs[-1][3] for i, _ in operators):
+                return []
+            if _heredoc_feeds_only_inert_owner(
+                command, command_start, command_end, specs[0][3], operators, consumer_re, receiver_is_inert,
+            ):
                 ranges.extend((body_start, body_end) for body_start, body_end, _opener in body_ranges)
         command_start = body_cursor
     return ranges
@@ -333,15 +348,23 @@ def _replace_ranges(command: str, ranges: list[tuple[int, int]], keep_newlines: 
     return "".join(parts) + command[previous:]
 
 
-def strip_inert_heredoc_bodies(command: str, *, mask_code_consumers: bool = True) -> str:
+def strip_inert_heredoc_bodies(
+    command: str,
+    *,
+    mask_code_consumers: bool = True,
+    receiver_is_inert: Callable[[str, str], bool] | None = None,
+) -> str:
     """Mask heredoc bodies that are provably inert data (see module docstring).
 
     ``mask_code_consumers=False`` also leaves bodies owned by code-bearing interpreters
     (``python``, ``osascript``) visible: their payload executes at runtime, so a scanner that
     looks for forbidden substrings must not have them blanked (#127698).
+    ``receiver_is_inert`` can veto an otherwise eligible mask using the command prefix
+    through the opener and the owning simple command. It cannot admit any new syntax.
     """
     consumer_re = _INERT_HEREDOC_CONSUMER_RE if mask_code_consumers else _STRICT_INERT_HEREDOC_CONSUMER_RE
-    return _replace_ranges(command, _inert_heredoc_body_ranges(command, consumer_re), keep_newlines=True)
+    ranges = _inert_heredoc_body_ranges(command, consumer_re, receiver_is_inert=receiver_is_inert)
+    return _replace_ranges(command, ranges, keep_newlines=True)
 
 
 def mask_heredoc_bodies_for_shell_scan(command: str, *, code_consumers: bool) -> str:

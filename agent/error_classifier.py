@@ -62,6 +62,7 @@ class FailoverReason(enum.Enum):
     guardrail_blocked = "guardrail_blocked"  # Provider-side prompt-injection guardrail (OpenRouter Guardrails) rejected the request payload — account setting, not the key
     model_entitlement = "model_entitlement"  # This account cannot use the requested model — rotate credential (model-scoped), else fall back
     incomplete_response = "incomplete_response"  # Codex/Responses turn stuck emitting reasoning only (no answer, no tool call) after replay + nudge — hand to a different provider
+    opaque_request_rejection = "opaque_request_rejection"  # Official Codex bare400: unknown cause, bounded transport retry only
     format_error = "format_error"        # 400 bad request — abort or strip + retry
     role_alternation = "role_alternation"  # Strict chat template rejected adjacent same-role messages — merge them for this destination and retry
     invalid_encrypted_content = "invalid_encrypted_content"  # Responses replay blob rejected — strip replay state and retry
@@ -1618,6 +1619,12 @@ def _classify_400(c: _Ctx) -> Verdict:
     verdict = _first_match(size_text, _400_TAIL_RULES)
     if verdict is not None:
         return verdict
+    # Exact opaque official Codex rejection (open proposal #148053), not evidence of
+    # overflow or malformed history. Never feed this into generic retry/failover.
+    from agent.codex_headers import is_official_codex_base_url
+    if (c.provider_slug == "openai-codex" and is_official_codex_base_url(c.base_url)
+            and c.body == {"detail": "Bad Request"}):
+        return _v(_R.opaque_request_rejection, retryable=False, should_fallback=False)
     # Generic 400 + large session → probable overflow (Anthropic can return a
     # bare "Error"); proxy shapes are read so a descriptive rejection isn't "bare".
     body_msg = next((m for m in (str(x or "").strip().lower() for x in _body_message_candidates(c.body)) if m), "")

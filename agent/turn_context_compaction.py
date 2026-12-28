@@ -14,6 +14,7 @@ import time
 from dataclasses import dataclass
 from typing import Any, Dict, List, Optional
 
+from agent.codex_responses_adapter import native_responses_owns_automatic_compaction
 from agent.context_engine import automatic_compaction_status_message
 from agent.conversation_compression import (
     IDLE_COMPACTION_STATUS_TEMPLATE, PREFLIGHT_COMPRESSION_STATUS_TEMPLATE,
@@ -143,10 +144,20 @@ def run_turn_start_compaction(
     # A Stop during the idle pass skips preflight; the loop's first iteration ends the turn interrupted.
     if _idle_compaction(agent, out, system_message, user_message, effective_task_id):
         return out
-    _preflight_compression(agent, out, system_message, user_message, effective_task_id)
-    from agent.turn_proactive_prune import turn_start_cold_prune
+    from agent.turn_context import PreflightCompressionTimedOut
+    try:
+        _preflight_compression(agent, out, system_message, user_message, effective_task_id)
+    except PreflightCompressionTimedOut as exc:
+        # Only an admitted timeout/cooldown owns the actual input. Refusals still
+        # withdraw their staged row so a retry cannot duplicate it (#7100).
+        if exc.retryable:
+            exc.messages = out.messages
+            exc.conversation_history = out.conversation_history
+        raise
+    if not native_responses_owns_automatic_compaction(agent):
+        from agent.turn_proactive_prune import turn_start_cold_prune
 
-    turn_start_cold_prune(agent, out, effective_task_id)
+        turn_start_cold_prune(agent, out, effective_task_id)
     return out
 
 
@@ -189,6 +200,8 @@ def idle_compaction_admission(
     turn-start trigger and the gateway's background run: None when they refuse."""
     from agent import turn_context as _tc
 
+    if native_responses_owns_automatic_compaction(agent):
+        return None
     _compressor = agent.context_compressor
     # A live or restored native checkpoint must reach its issuer once so real usage,
     # rather than an opaque ciphertext estimate, decides whether local compression is
@@ -301,6 +314,11 @@ def _preflight_compression(
     if not agent.compression_enabled:
         _rearm_uncompressed_overflow_warn(agent, out.messages, out.active_system_prompt)
         return
+    # Native eligibility is an admission policy, not just a lower threshold:
+    # even anchored pressure must let the next provider request go first. Keep
+    # local feasibility clamps, warnings, pruning and engine maintenance out.
+    if native_responses_owns_automatic_compaction(agent):
+        return
     _compressor = agent.context_compressor
     # A structural no-op ("nothing eligible among N messages") is a verdict about that transcript;
     # the gateway daemon keeps this compressor across turns, so a grown transcript re-arms it.
@@ -352,6 +370,14 @@ def _preflight_compression(
             f"{_compressor.last_real_prompt_tokens:,}",
         )
     elif _compression_cooldown:
+        from agent.conversation_compression import request_exceeds_model_window
+        if request_exceeds_model_window(agent, _preflight_tokens) is True:
+            raise _tc.PreflightCompressionTimedOut(
+                "Context compression is cooling down and the request still exceeds the model window. "
+                "The provider call was not sent; history and accepted input are preserved. "
+                "Wait for the cooldown or use /compress for an explicit retry.",
+                retryable=True,
+            )
         logger.info(
             "Skipping preflight compression: same-session cooldown active "
             "(~%s seconds remaining, session %s)",

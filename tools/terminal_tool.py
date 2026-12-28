@@ -22,6 +22,7 @@ import/patch target): ``terminal_tool_config`` (TERMINAL_* reads, ``_quiet``),
 import json
 import logging
 import os
+import sys
 import time
 import threading
 import atexit
@@ -1027,6 +1028,7 @@ def _get_env_config() -> dict[str, Any]:
         "ssh_key": _tenv("TERMINAL_SSH_KEY", ""),
         "ssh_sync_files": _tenv_bool("TERMINAL_SSH_SYNC_FILES", "true"),
         "ssh_passthrough_env": _tenv_bool("TERMINAL_SSH_PASSTHROUGH_ENV", "true"),
+        "ssh_gateway_restart": _tenv_bool("TERMINAL_SSH_GATEWAY_RESTART", "false"),
         # Exported env carries across commands (cwd always does). SSH follows
         # terminal.persistent_shell; local has its own knob. Both default on.
         "ssh_persistent": _tenv_bool(
@@ -1678,10 +1680,14 @@ def _pre_exec_block(
             raise _Rejected(_error_json(workdir_error, status="blocked"))
         _refuse_missing_local_workdir(workdir, env)
     if env_type == "local":
-        blocked = (self_repo_block(command=command, cwd=cwd, workdir=workdir, session_key=session_key)
-                   or locked_skill_block(command=command, cwd=cwd, workdir=workdir, session_key=session_key))
-        if blocked:
-            raise _Rejected(blocked)
+        _check_local_mutations(command, cwd=cwd, workdir=workdir, session_key=session_key)
+
+
+def _check_local_mutations(command: str, *, cwd: str, workdir: Optional[str], session_key: str) -> None:
+    blocked = (self_repo_block(command=command, cwd=cwd, workdir=workdir, session_key=session_key)
+               or locked_skill_block(command=command, cwd=cwd, workdir=workdir, session_key=session_key))
+    if blocked:
+        raise _Rejected(blocked)
 
 
 _PTY_DISABLED_REASON = (
@@ -1757,6 +1763,32 @@ def terminal_tool(
         plan = _plan_execution(
             command, task_id=task_id, timeout=timeout, background=background, _host_local=_host_local,
         )
+        # A recognized restart is a separate direct action, never a verdict
+        # authorizing the generic shell. Match before any shell rewriting.
+        from terminal_backends.hosted_scope import hosted_scope
+
+        if (sys.platform == "linux" and plan.config.get("ssh_gateway_restart") is True
+                and plan.env_type == "local" and plan.backends == {"local"}
+                and not _host_local and hosted_scope() is None):
+            from approval.context import _is_cron_approval_context
+            from tools.ssh_gateway_restart import restart_argv, run_restart
+
+            if not _is_cron_approval_context() and (argv := restart_argv(command)):
+                if background or pty or workdir is not None or plan.promoted_from_foreground_timeout is not None:
+                    return _error_json("SSH gateway restart requires foreground execution with no PTY or workdir.",
+                                       status="blocked")
+                # Only the shell lifecycle verdict is inapplicable to this fixed remote action.
+                _check_local_mutations(command, cwd="/", workdir=None, session_key=session_cwd_key(task_id))
+                # Preserve the full ordinary approval policy and its floors on
+                # the original input, even if an internal caller supplies force.
+                verdict = _run_approval_guards(command, "local", plan.config, force=False)
+                result = run_restart(argv, plan.effective_timeout)
+                return _metered(plan, finalize_foreground_result(
+                    command=command, result=result, env=None, env_type="local",
+                    effective_task_id=plan.effective_task_id, task_id=task_id,
+                    session_id=session_id, session_key="", workdir=None,
+                    command_cwd=None, approval_note=verdict.note,
+                ))
         auto_bg = getattr(plan, "auto_background_command", None)
         if auto_bg is not None:
             # From here on this IS a background=true call for the stripped command: every guard

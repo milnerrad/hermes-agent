@@ -481,10 +481,13 @@ def export_current_turn_boundary(agent: Any, result: Any, user_message: Any) -> 
     too; ``current_turn_message_uid`` rides along so the store selects by it, never re-guessing by text).
     Otherwise the keys are omitted and hosts fail closed.
 
-    A preflight-timeout envelope carries the prior history without this turn's row (#7100), so a
-    repeated prompt would resolve to its historical copy: nothing is exported there.
+    Legacy timeout envelopes carrying only prior history cannot export a boundary:
+    an identical historical prompt could otherwise be mistaken for this turn.
+    Recoverable timeouts explicitly retain their actual accepted input row.
     """
-    if not isinstance(result, dict) or result.get("turn_exit_reason") == "context_compression_timeout":
+    if not isinstance(result, dict) or (
+        result.get("turn_exit_reason") == "context_compression_timeout" and not result.get("accepted_user_input")
+    ):
         return result
     messages = result.get("messages")
     turn_id = str(getattr(agent, "_current_turn_id", "") or "")
@@ -542,6 +545,10 @@ class PreflightCompressionTimedOut(RuntimeError):
 
     unsent_row_id: Optional[int] = None
 
+    def __init__(self, message: str, *, retryable: bool = False):
+        super().__init__(message)
+        self.retryable = retryable
+
 
 def timed_out_request_fits_window(agent, request_tokens: int) -> bool:
     """True (and log the uncompressed send) when the estimated request fits the model window;
@@ -573,7 +580,8 @@ def _fail_closed_after_preflight_timeout(agent, request_tokens: int) -> None:
     raise PreflightCompressionTimedOut(
         "Context compression timed out before it could commit while the request "
         f"was still approximately {request_tokens:,} tokens. The provider call "
-        "was not sent. Run /compress and wait for it to finish, then retry."
+        "was not sent. Run /compress and wait for it to finish, then retry.",
+        retryable=True,
     )
 
 
@@ -599,7 +607,8 @@ def _fail_closed_on_insufficient_progress(agent, request_tokens: int) -> None:
     raise PreflightCompressionTimedOut(
         "Context compression could not bring this session under the model's context window "
         f"(~{request_tokens:,} tokens vs {window:,}). The provider call was not "
-        "sent. Start a new session with /new; this session is too large to compress further."
+        "sent. Start a new session with /new; this session is too large to compress further.",
+        retryable=False,
     )
 
 
@@ -1702,7 +1711,8 @@ def build_turn_context(
             effective_task_id=effective_task_id,
         )
     except PreflightCompressionTimedOut as exc:
-        _withdraw_refused_input(agent, exc, pending_cli_message)
+        if not (exc.retryable and isinstance(getattr(exc, "messages", None), list)):
+            _withdraw_refused_input(agent, exc, pending_cli_message)
         raise
     finally:
         agent._input_saved_for_compaction = None

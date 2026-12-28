@@ -1429,6 +1429,7 @@ class AIAgent(
             max_iterations=function_args.get("max_iterations"), role=function_args.get("role"),
             background=not (getattr(self, "_delegate_depth", 0) > 0), images=function_args.get("images"),
             action=function_args.get("action"), fail_fast=function_args.get("fail_fast"),
+            owed_update=function_args.get("owed_update") is True,
             subagent_id=function_args.get("subagent_id"), message=function_args.get("message"), parent_agent=self,
             request_id=request_id,  # the call's tool_call_id: a resend returns the original receipt
         )

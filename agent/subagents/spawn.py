@@ -677,7 +677,7 @@ def delegate_task(
     output_schema: Optional[dict[str, Any]] = None, images: Optional[list[str]] = None, action: Optional[str] = None,
     subagent_id: Optional[str] = None, message: Optional[str] = None, parent_agent=None,
     credentials_cfg: Optional[dict[str, Any]] = None, fail_fast: Optional[bool] = None,
-    request_id: Optional[str] = None,
+    request_id: Optional[str] = None, owed_update: bool = False,
 ) -> str:
     """Spawn child agents (single ``goal`` or ``tasks=[...]`` batch) or control running ones. ``action``
     list/steer/stop run synchronously and bypass the pause gate, depth limit and async dispatch. ``role`` is legacy
@@ -709,15 +709,16 @@ def delegate_task(
 
     payload = {"goal": goal, "context": context, "tasks": tasks, "role": role, "output_schema": output_schema,
                "images": images, "background": background, "credentials_cfg": credentials_cfg,
-               # Only a set fail_fast joins the identity: receipts digested without it still match their resend.
+               # Preserve older receipt identities unless the caller explicitly changes delivery or fail-fast.
+               **({"owed_update": True} if owed_update is True else {}),
                **({"fail_fast": fail_fast} if fail_fast is not None else {})}
     return admit(parent_agent, request_id, payload, lambda admission: _spawn(
         goal, context, tasks, max_iterations, role, background, output_schema, images, parent_agent,
-        credentials_cfg, admission, fail_fast=fail_fast))
+        credentials_cfg, admission, fail_fast=fail_fast, owed_update=owed_update))
 
 
 def _spawn(goal, context, tasks, max_iterations, role, background, output_schema, images, parent_agent,
-           credentials_cfg, admission, *, fail_fast=None) -> str:
+           credentials_cfg, admission, *, fail_fast=None, owed_update=False) -> str:
     """The spawn path of :func:`delegate_task`, run at most once per caller request (``admission`` is its held
     claim, or None without a request id)."""
     top_role = _normalize_role(role)
@@ -824,7 +825,7 @@ def _spawn(goal, context, tasks, max_iterations, role, background, output_schema
     batch = _Batch(
         task_list, children, parent_agent, creds, context, top_role, max_children,
         live_deleg_id, live_writers, live_paths, *origin, overall_start,
-        live_home=_live_home, refused=refused, admission=admission,
+        live_home=_live_home, refused=refused, admission=admission, owed_update=owed_update is True,
         waves=WaveGate.for_call(task_list, children, max_children, cost_cap,
                                 is_truthy_value(fail_fast, default=False)),
     )

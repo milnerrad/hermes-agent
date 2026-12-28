@@ -100,7 +100,10 @@ def _continue_as_parent(runner: Any, db: Any, record: dict[str, Any], unit: dict
             logger.warning("automatic resume of %s: no stand-in parent", record["subagent_id"], exc_info=True)
             return {"error": f"{STAND_IN_FAILED}: {type(exc).__name__}: {exc}"}
         try:
-            return json.loads(continue_subagent(record["subagent_id"], message, parent, background=True, auto=True))
+            # This retry continues the prior async unit's promise, not a new opt-in.
+            owed_update = (unit.get("task") or {}).get("owed_update") is True
+            return json.loads(continue_subagent(record["subagent_id"], message, parent, background=True, auto=True,
+                                                owed_update=owed_update))
         finally:
             parent.release_clients()
 

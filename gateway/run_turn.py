@@ -190,6 +190,14 @@ class GatewayTurnMixin(GatewayBackgroundMixin, GatewayTurnPrepareMixin, GatewayT
             # Capture the launch session id so post-run compression publication is identity-guarded
             # (a /new may move session_entry.session_id while the old run is still unwinding).
             _run_start_session_id = session_entry.session_id
+            pin = getattr(event, "_goal_continuation_pin", None)
+            if isinstance(pin, tuple):
+                from gateway.session_automation import goal_wake_current
+                if not await asyncio.to_thread(goal_wake_current, self, source, pin):
+                    return None
+                if (_run_start_session_id != pin[1] or
+                        not self._is_session_run_current(_quick_key, run_generation)):
+                    return None
             _turn_started_monotonic = time.monotonic()
             # Admission/typing is not execution. All routing, authorization and
             # turn preparation gates have passed when the agent runner is entered.
@@ -268,10 +276,12 @@ class GatewayTurnMixin(GatewayBackgroundMixin, GatewayTurnPrepareMixin, GatewayT
             await self._record_room_silence_decision(
                 session_key, agent_result, _intentional_silence,
                 display_kind=prepared.persist_user_display_kind, reply_expected=event.reply_expected)
-            return await self._deliver_turn_response_then_limit_offer(
+            delivered = await self._deliver_turn_response_then_limit_offer(
                 event, source, session_entry, session_key, run_generation,
                 agent_result, agent_messages, response, _footer_line, _intentional_silence,
             )
+            event._goal_judged_session_id = agent_result.get("session_id") or _run_start_session_id
+            return delivered
 
         except Exception as e:
             return await self._hmwa_agent_error_reply(e, event, source, session_entry, session_key, prepared)
@@ -1654,6 +1664,12 @@ class GatewayTurnMixin(GatewayBackgroundMixin, GatewayTurnPrepareMixin, GatewayT
             await _run_followup_processing_hook(_hook_adapter, _turn_event, "on_processing_start")
             # Re-baseline now (the outer handler refreshes only after recursion): else the coherence guard (#45966) takes our own writes for another process's and rebuilds the cached agent (#46237).
             await self._refresh_agent_cache_message_count(session_key, session_id)
+            pin = getattr(pending_event, "_goal_continuation_pin", None)
+            if isinstance(pin, tuple):
+                from gateway.session_automation import goal_wake_current
+                if (not await asyncio.to_thread(goal_wake_current, self, next_source, pin) or
+                        pin[1] != session_id or not self._is_session_run_current(session_key, run_generation)):
+                    return await _close_superseded_followup(_hook_adapter, _turn_event, result)
             if self._followup_superseded(session_key, run_generation, source, pending_event, pending):  # ty: ignore[missing-attribute]  # recheck after the hook and refresh awaits
                 return await _close_superseded_followup(_hook_adapter, _turn_event, result)
             # The follow-up is its own sender's turn: approvals it raises name that sender, not the opener.

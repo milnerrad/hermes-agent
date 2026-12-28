@@ -316,12 +316,15 @@ def _moa_reference_metrics_for_hook(agent: Any) -> list[dict[str, object]] | Non
         return None
 
 
-def _apply_active_turn_redirect(agent: Any, messages: list[dict[str, Any]], text: str) -> None:
+def _apply_active_turn_redirect(agent: Any, messages: list[dict[str, Any]], text: str) -> bool:
     """Append a provider-safe checkpoint and correction to the live turn so role alternation
     holds and cached messages stay byte-identical. INVARIANTS: raw chain-of-thought never enters
     replayable content (inlined CoT reads as a prefill jailbreak and bricks the session with
     empty-response storms); the interruption scaffold is replay text carried only in the user
-    correction's ``api_content``; an on-screen-empty placeholder is ``display_kind=hidden``."""
+    correction (``api_content`` for text, native blocks for images); an on-screen-empty placeholder is ``display_kind=hidden``."""
+    from agent.image_steering import ImageSteer, defer_unsupported_images
+    if defer_unsupported_images(agent, text):
+        return False
     visible = agent._strip_think_blocks(getattr(agent, "_current_streamed_assistant_text", "") or "").strip()
 
     checkpoint_parts = [_INTERRUPT_SCAFFOLD_MARKER]
@@ -334,7 +337,7 @@ def _apply_active_turn_redirect(agent: Any, messages: list[dict[str, Any]], text
     elif visible:
         checkpoint_parts += ["Visible response before the interruption:", visible]
     checkpoint = "\n\n".join(checkpoint_parts)
-    correction = f"[Context from the interrupted assistant response]\n{checkpoint}\n\n{text}"
+    prefix = f"[Context from the interrupted assistant response]\n{checkpoint}\n\n"
 
     # The live tail is normally user or tool, so an assistant placeholder + correction
     # keeps strict alternation; if the tail is already assistant, the checkpoint is folded
@@ -346,7 +349,9 @@ def _apply_active_turn_redirect(agent: Any, messages: list[dict[str, Any]], text
         # as assistant text the model echoes it (#81841).
         append_message(messages, {"role": "assistant", "content": visible} if visible else hidden_interrupt_placeholder_row())
     # Transcript shows the user's own words; the provider replays the scaffolded form.
-    row = {"role": "user", "content": text, "api_content": correction}
+    # A string-only api_content sidecar cannot durably carry native image blocks.
+    row = ({"role": "user", "content": text.content(prefix)} if isinstance(text, ImageSteer)
+           else {"role": "user", "content": text, "api_content": prefix + text})
     from agent.interrupt_control import stage_redirect_row
     from agent.voice_turn_route import flag_spoken_redirect
     staged_row = flag_spoken_redirect(agent, row)
@@ -361,6 +366,7 @@ def _apply_active_turn_redirect(agent: Any, messages: list[dict[str, Any]], text
     # learned a block was open and leaked delta2 as content).
     agent._current_streamed_assistant_text = ""
     agent._stream_needs_break = True
+    return True
 
 
 def _credential_refresh_profile(agent: Any) -> Any:
@@ -1430,17 +1436,28 @@ def _preflight_timeout_result(agent, exc, conversation_history) -> dict[str, Any
     logger.warning(
         "Turn-start preflight compression timed out — ending turn with typed recovery result: %s", exc,
     )
-    # Clear note_turn_start's tripwire slot: the early return skips the persist funnel (#7100).
+    retryable = getattr(exc, "retryable", True) is True
+    accepted = retryable and isinstance(getattr(exc, "messages", None), list)
+    messages = exc.messages if accepted else list(conversation_history or [])
+    if accepted:
+        from agent.turn_context import _persist_turn_start
+        _persist_turn_start(agent, messages, getattr(exc, "conversation_history", conversation_history),
+                            getattr(agent, "_pending_cli_user_message", None))
     from agent.agent_runtime_helpers import note_turn_persisted
     note_turn_persisted(agent)
-    # Not _COMPRESSION_TIMEOUT_FINAL_RESPONSE — that describes a different state
-    # (compression ran, could not reduce); the exception text carries the guidance.
-    return _partial_turn_result(
-        str(exc), list(conversation_history or []), 0,
-        failed=True, compression_exhausted=True, turn_exit_reason="context_compression_timeout",
-        failure_reason="context_overflow", failure_retryable=False,
-        **({} if exc.unsent_row_id is None else {"refused_turn_boundary_row_id": exc.unsent_row_id}),
+    result = _partial_turn_result(
+        str(exc), messages, 0, failed=True, turn_exit_reason="context_compression_timeout",
+        failure_reason="context_compression_timeout" if retryable else "context_overflow",
+        failure_retryable=retryable,
     )
+    if accepted:
+        result["accepted_user_input"] = True
+    elif getattr(exc, "unsent_row_id", None) is not None:
+        # A worker cannot withdraw a refused row itself. Never drop an accepted input.
+        result["refused_turn_boundary_row_id"] = exc.unsent_row_id
+    if not retryable:
+        result["compression_exhausted"] = True
+    return result
 
 
 @dataclass
@@ -1792,9 +1809,10 @@ def _run_conversation_turn(
 
     result = _finalize_from_state(agent, s)
     if s._compression_timeout_exhausted:
-        # Reuse the gateway's context-recovery contract: transcript stays intact while
-        # future input can move to a clean session (#98722).
-        result.update(error=_COMPRESSION_TIMEOUT_FINAL_RESPONSE, partial=True, compression_exhausted=True)
+        # No summary committed. Preserve the session and accepted input for a
+        # retry after cooldown, never advertise permanent exhaustion/reset.
+        result.update(error=_COMPRESSION_TIMEOUT_FINAL_RESPONSE, partial=True,
+                      failure_reason="context_compression_timeout", failure_retryable=True)
     return result
 
 

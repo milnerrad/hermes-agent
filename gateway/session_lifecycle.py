@@ -445,9 +445,13 @@ class SessionLifecycleMixin(SessionStoreHost):
             entry.last_resume_marked_at = _now()
         return self._update_entry(session_key, _apply)
 
-    def clear_resume_pending(self, session_key: str) -> bool:
-        """Clear the resume-pending flag after a successful resumed turn; True if cleared."""
+    def clear_resume_pending(self, session_key: str, *, expected_session_id: Optional[str] = None) -> bool:
+        """Clear a resumed turn's flag. An optional owner fence is checked under the routing lock."""
         def _prepare(entry: SessionEntry):
+            if expected_session_id is not None and (entry.session_id != expected_session_id or entry.suspended):
+                return ("abort", None, None)
+            if expected_session_id is not None and not entry.resume_pending:
+                return ("noop", None, None)
             if not entry.resume_pending:
                 return ("abort", None, None)
             # Save first (off-lock via _persist_entry_candidate). Clearing in memory before a save
@@ -458,6 +462,8 @@ class SessionLifecycleMixin(SessionStoreHost):
             return ("write", candidate, None)
 
         def _publish(current: SessionEntry, _state: Any) -> bool:
+            if expected_session_id is not None and (current.session_id != expected_session_id or current.suspended):
+                return False
             if not current.resume_pending:
                 return False
             _reset_resume(current)

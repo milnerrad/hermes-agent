@@ -14,7 +14,7 @@ from pathlib import Path
 
 from datetime import datetime, timedelta
 from dataclasses import dataclass, field, fields
-from typing import Dict, List, Optional, Any
+from typing import Dict, List, Optional, Any, Callable
 
 from .config import Platform, GatewayConfig, HomeChannel
 from .whatsapp_identity import canonical_whatsapp_identifier
@@ -1379,12 +1379,13 @@ class SessionStore(
             entry = self._entries.get(session_key)
             return dict(entry.model_override) if entry and entry.model_override else None
 
-    def reset_session(self, session_key: str, display_name: Optional[str] = None) -> Optional[SessionEntry]:
-        """Force reset a session, creating a new session ID."""
+    def reset_session(self, session_key: str, display_name: Optional[str] = None, *,
+                      _guard: Optional[Callable[[SessionEntry], bool]] = None) -> Optional[SessionEntry]:
+        """Force reset a session, creating a new session ID. Check any guard under the route lock."""
         self._ensure_loaded()
         with self._lock:
             old_entry = self._entries.get(session_key)
-            if old_entry is None:
+            if old_entry is None or (_guard is not None and not _guard(old_entry)):
                 return None
             now = _now()
             session_id = _new_session_id(now)

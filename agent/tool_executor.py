@@ -17,6 +17,7 @@ from pathlib import Path
 import logging
 import os
 import random
+import re
 import threading
 import time
 from dataclasses import dataclass, field
@@ -47,7 +48,13 @@ from agent.inline_tool_executors import (
 from agent.interpreter_shutdown import interpreter_shutting_down
 from agent.message_metadata import stamp_data_use, tag_turn_row
 from agent.session_persistence import sync_rewritten_tool_rows
-from agent.tool_batch_publication import ConcurrentBatchLanding
+from agent.tool_argument_integrity import (
+    INCOMPLETE_TOOL_ARGUMENTS_KEY,
+    incomplete_tool_arguments_after_schema_decode as _incomplete_after_schema_decode,
+    incomplete_tool_arguments_error_result as _incomplete_tool_arguments_error_result,
+    is_incomplete_tool_arguments_error_result as _is_incomplete_tool_arguments_error_result,
+)
+from agent.tool_batch_publication import ConcurrentBatchLanding, _HeldSlot
 from agent.tool_dispatch_evidence import DISPATCH_INTERRUPTED, refuse_unrecorded_dispatch
 from agent.tool_dispatch_helpers import (
     _NEVER_PARALLEL_TOOLS, _TerminalPostClaim, _blocked_tool_result, _bound_post_claim, _is_destructive_command,
@@ -85,6 +92,14 @@ release_replaced_skill_views = getattr(_skills_tool_dedup, "release_replaced_ski
 _LARGE_TOOL_RESULT_TRIM_CHARS = 1_000_000
 
 logger = logging.getLogger(__name__)
+
+_INCOMPLETE_KEY_ESCAPE_RE = re.compile(
+    "".join(
+        rf"(?:{re.escape(char)}|\\+u00{ord(char):02x})"
+        for char in INCOMPLETE_TOOL_ARGUMENTS_KEY
+    ),
+    re.IGNORECASE,
+)
 
 
 _pairing_tool_call_id = coalesce_tool_call_id  # canonical id used by the persisted assistant message
@@ -187,17 +202,52 @@ class _BatchAbandoned(BaseException):
 
 
 def _parse_tool_arguments(raw_arguments: Any) -> tuple[dict, Optional[str]]:
-    """Parse model-emitted arguments without repairing or coercing them."""
+    """Parse model-emitted arguments and reject lossy historical previews."""
     try:
         arguments = json.loads(raw_arguments)
     except (json.JSONDecodeError, TypeError):
         arguments = None
+    incomplete_result = _incomplete_tool_arguments_error_result(arguments)
+    if isinstance(arguments, dict) and incomplete_result:
+        return {}, incomplete_result
     if isinstance(arguments, dict):
         return arguments, None
     return {}, json.dumps(
         {"error": "Invalid tool arguments", "message": "Tool arguments must be a valid JSON object; tool was not executed."},
         ensure_ascii=False,
     )
+
+
+def _schema_decoded_integrity_result(
+    function_name: str, function_args: dict[str, Any]
+) -> Optional[str]:
+    """Purely preview schema container decoding before execution lifecycle."""
+    from tools.registry import registry
+
+    schema = registry.get_schema(function_name)
+    parameters = schema.get("parameters") if isinstance(schema, dict) else None
+    if not isinstance(parameters, dict):
+        return None
+    preview_args = function_args
+    try:
+        from tools.schema_sanitizer import unrename_tool_args
+
+        preview_args = unrename_tool_args(parameters, dict(function_args))
+    except Exception:
+        pass
+    return _incomplete_after_schema_decode(preview_args, parameters)
+
+
+def _may_contain_incomplete_provenance(value: Any) -> bool:
+    """Cheap gate for literal or JSON-escaped reserved provenance keys."""
+    if isinstance(value, str):
+        serialized = value
+    else:
+        try:
+            serialized = json.dumps(value, ensure_ascii=True)
+        except (TypeError, ValueError):
+            return False
+    return _INCOMPLETE_KEY_ESCAPE_RE.search(serialized) is not None
 
 
 def _resolve_concurrent_tool_timeout() -> float | None:
@@ -349,7 +399,13 @@ def _append_skipped_tool_results(
     ``not_started``) per call with ``hook_id`` overriding the hook's id; ``flush_stage`` flushes after each
     append and returns False on the first failed flush when ``stop_on_flush_failure``."""
     from agent.terminal_approval_batch import claim_skipped_post
-    for tc in tool_calls:
+    for pc in tool_calls:
+        if error := _integrity_result_for_call(pc):
+            ok = _append_integrity_rejection(agent, messages, pc.ref(effective_task_id), error)
+            if not ok and stop_on_flush_failure:
+                return False
+            continue
+        tc = pc.tool_call
         name = _tc_name(tc)
         result = content.replace("{name}", name)
         messages.append(tag_turn_row(make_tool_result_message(name, result, _pairing_tool_call_id(tc), effect_disposition="none")))
@@ -410,10 +466,23 @@ def _unwrap_tool_search_call(agent, function_name: str, function_args: dict,
         from tools import deferral as _ts
         if function_name != _ts.TOOL_CALL_NAME:
             return function_name, function_args, None
+        # The connector sentinel hides entries, including stringified arguments.
+        # Preview only: never unwrap a batch or let this check widen scope.
+        entries, _ = _ts.normalize_tool_call_entries(function_args)
+        for entry in entries:
+            args = entry["arguments"]
+            error = _incomplete_tool_arguments_error_result(args)
+            if not error and _may_contain_incomplete_provenance(args):
+                error = _schema_decoded_integrity_result(entry["name"], args)
+            if error:
+                return function_name, {}, error
         underlying, underlying_args, err = _ts.resolve_underlying_call(function_args)
         # Connector batches keep the wrapper: scope/probe/hooks run per entry in the batch dispatcher.
         if err or not underlying or underlying == _ts.CONNECTOR_BATCH_SENTINEL:
             return function_name, function_args, None
+        integrity_result = _incomplete_tool_arguments_error_result(underlying_args)
+        if integrity_result:
+            return underlying, underlying_args, integrity_result
         if underlying not in _tool_search_scoped_names(agent):
             if underlying.startswith("mcp__"):
                 from tools.mcp.manager import lookup_parked_mcp_tool  # health: allow PLC0415 -- keep MCP runtime lazy on non-MCP calls
@@ -459,7 +528,53 @@ def _parse_tool_call(agent, tool_call, *, flatten_probe: bool = False) -> _Parse
     scope_block = None
     if parse_error is None:
         name, args, scope_block = _unwrap_tool_search_call(agent, name, args, flatten_probe=flatten_probe)
+        if scope_block is None and _may_contain_incomplete_provenance(args):
+            scope_block = _schema_decoded_integrity_result(name, args)
+    # Approval preparation also uses parse_error as its non-runnable barrier.
+    if _is_incomplete_tool_arguments_error_result(scope_block):
+        args, parse_error, scope_block = {}, scope_block, None
     return _ParsedCall(tool_call, name, args, [], parse_error, scope_block)
+
+
+def _integrity_result_for_call(pc: _ParsedCall) -> Optional[str]:
+    """Return a fail-closed integrity result without treating ordinary parse/scope errors as provenance failures."""
+    if _is_incomplete_tool_arguments_error_result(pc.parse_error):
+        return pc.parse_error
+    if _is_incomplete_tool_arguments_error_result(pc.scope_block):
+        return pc.scope_block
+    return None
+
+
+def _integrity_message(ref: _ToolCallRef, result: str) -> dict:
+    """Persist an integrity rejection without firing activity, middleware, lifecycle, or UI callbacks."""
+    message = make_tool_result_message(
+        ref.name, result, ref.call_id, effect_disposition="none"
+    )
+    # Integrity diagnostics are executor-authored control results, not output
+    # from the rejected external tool; keep their machine-readable JSON raw.
+    message["content"] = result
+    message.pop("_tool_output_risk", None)
+    return message
+
+
+def _append_integrity_rejection(agent, messages: list, ref: _ToolCallRef, result: str) -> bool:
+    messages.append(tag_turn_row(_integrity_message(ref, result)))
+    return _flush_session_db_after_tool_progress(
+        agent, messages, stage=f"rejected incomplete tool arguments {ref.name}"
+    )
+
+
+class _IntegrityAwareLanding(ConcurrentBatchLanding):
+    """Use the upstream ordered durable landing, without observing rejected previews as tool output."""
+
+    def _commit_slot(self, index: int, outcome) -> bool:
+        pc = self.batch.parsed_calls[index]
+        rejection = _integrity_result_for_call(pc)
+        if rejection is None:
+            return super()._commit_slot(index, outcome)
+        ref = pc.ref(self.effective_task_id)
+        held = _HeldSlot(ref) if self.failed or self.admitting or index != self.next_slot else None
+        return self._lander(index, held)(_integrity_message(ref, rejection), "", "")
 
 
 @dataclass
@@ -1369,8 +1484,12 @@ class _ConcurrentBatch:
         # Set once a slot's guardrail ``before_call`` has decided (refusals included).
         self.admissions = {i: threading.Event() for i, pc in enumerate(parsed_calls) if pc.parse_error is None}
         for i, pc in enumerate(parsed_calls):
-            if pc.parse_error is not None:
-                self.results[i] = _ToolOutcome(pc.ref(effective_task_id), pc.parse_error, 0.0, True, True)
+            integrity_result = _integrity_result_for_call(pc)
+            terminal_result = integrity_result or pc.parse_error
+            if terminal_result is not None:
+                self.results[i] = _ToolOutcome(
+                    pc.ref(effective_task_id), terminal_result, 0.0, True, True
+                )
         self.gate = _StartOrderGate(_start_order_gate_timeout(timeout_s))
         self.authorization_gate = _ConcurrentToolAuthorizationGate()
         self.timed_out_indices: set[int] = set()
@@ -1563,7 +1682,11 @@ class _ConcurrentBatch:
 
     def run(self) -> None:
         """Dispatch the runnable calls on a daemon pool and wait for the batch."""
-        runnable = [i for i, pc in enumerate(self.parsed_calls) if pc.parse_error is None]
+        runnable = [
+            i
+            for i, pc in enumerate(self.parsed_calls)
+            if pc.parse_error is None and _integrity_result_for_call(pc) is None
+        ]
         if not runnable:
             return
         self.deadline = time.monotonic() + self.timeout_s if self.timeout_s is not None else None
@@ -1621,10 +1744,15 @@ def execute_tool_calls_concurrent(agent, assistant_message, messages: list, effe
     num_tools = len(tool_calls)
     _tool_budget = _budget_for_agent(agent)  # once per turn, not per result
 
+    parsed_calls = [_parse_tool_call(agent, tc) for tc in tool_calls]
+
+    # Parse and integrity-classify before honoring a pre-existing interrupt.
+    # Integrity rejections remain lifecycle-silent; ordinary malformed calls are
+    # cancelled consistently with replayable calls when cancellation is pending.
     if agent._interrupt_requested:
         print(f"{agent.log_prefix}⚡ Interrupt: skipping {num_tools} tool call(s)")
         _append_skipped_tool_results(
-            agent, messages, tool_calls, effective_task_id,
+            agent, messages, parsed_calls, effective_task_id,
             content=f"[Tool execution cancelled — {{name}} was skipped. {interrupt_skip_wording(agent)}]",
             emit_cancelled_hook=True,
             flush_stage="cancelled tool result",
@@ -1632,22 +1760,40 @@ def execute_tool_calls_concurrent(agent, assistant_message, messages: list, effe
         )
         return
 
-    parsed_calls = [_parse_tool_call(agent, tc) for tc in tool_calls]
-
-    tool_names_str = ", ".join(pc.name for pc in parsed_calls)
-    if _tool_progress_enabled(agent):
-        print(f"  ⚡ Concurrent: {num_tools} tool calls — {tool_names_str}")
+    runnable_calls = [
+        pc
+        for pc in parsed_calls
+        if pc.parse_error is None and _integrity_result_for_call(pc) is None
+    ]
+    if runnable_calls and _tool_progress_enabled(agent):
+        runnable_names = ", ".join(pc.name for pc in runnable_calls)
+        print(
+            f"  ⚡ Concurrent: {len(runnable_calls)} tool calls — {runnable_names}"
+        )
 
     # Resolved before the batch is built so the start-order gate can clamp under the deadline.
     from agent.tool_executor_deadline import batch_deadline
 
     timeout_s = batch_deadline(_resolve_concurrent_tool_timeout(), parsed_calls)
     batch = _ConcurrentBatch(agent, messages, effective_task_id, parsed_calls, timeout_s)
-    agent._current_tool = tool_names_str
-    agent._touch_activity(f"executing {num_tools} tools concurrently: {tool_names_str}")
-    landing = ConcurrentBatchLanding(agent, messages, effective_task_id, batch, _tool_budget)
+    if runnable_calls:
+        runnable_names = ", ".join(pc.name for pc in runnable_calls)
+        agent._current_tool = runnable_names
+        agent._touch_activity(
+            f"executing {len(runnable_calls)} tools concurrently: {runnable_names}"
+        )
+    landing = _IntegrityAwareLanding(agent, messages, effective_task_id, batch, _tool_budget)
 
-    spinner = _start_quiet_tool_spinner(agent, "", {}, label=f"⚡ running {num_tools} tools concurrently")
+    spinner = (
+        _start_quiet_tool_spinner(
+            agent,
+            "",
+            {},
+            label=f"⚡ running {len(runnable_calls)} tools concurrently",
+        )
+        if runnable_calls
+        else None
+    )
     try:
         landing.run()
     finally:
@@ -1913,14 +2059,22 @@ def _execute_tool_calls_sequential(agent, assistant_message, messages: list, eff
     owns turn-end work)."""
     _tool_budget = _budget_for_agent(agent)  # once per turn, not per result
     tool_calls = assistant_message.tool_calls
+    # Parse every call up front so provenance failures are classified before any
+    # pre-existing interrupt or lifecycle/callback side effect.
+    parsed_calls = [
+        _parse_tool_call(agent, tool_call, flatten_probe=True)
+        for tool_call in tool_calls
+    ]
 
-    for i, tool_call in enumerate(tool_calls, 1):
+    for i, pc in enumerate(parsed_calls, 1):
         if getattr(agent, "_incremental_persistence_failed", False):
             return
-        # Check interrupt BEFORE each tool so a "stop" during the previous one skips the rest.
         if agent._interrupt_requested:
             if not _skip_remaining_sequential(
-                agent, messages, tool_calls[i - 1:], effective_task_id,
+                agent,
+                messages,
+                parsed_calls[i - 1 :],
+                effective_task_id,
                 notice="tool call(s)",
                 content=f"[Tool execution cancelled — {{name}} was skipped. {interrupt_skip_wording(agent)}]",
                 emit_cancelled_hook=True,
@@ -1930,8 +2084,12 @@ def _execute_tool_calls_sequential(agent, assistant_message, messages: list, eff
                 return
             break
 
-        pc = _parse_tool_call(agent, tool_call, flatten_probe=True)
         ref = pc.ref(effective_task_id)
+        integrity_result = _integrity_result_for_call(pc)
+        if integrity_result is not None:
+            if not _append_integrity_rejection(agent, messages, ref, integrity_result):
+                return
+            continue
         if pc.parse_error is not None:
             if not _append_invalid_arguments_result(agent, messages, ref, pc.parse_error):
                 return
@@ -1943,7 +2101,7 @@ def _execute_tool_calls_sequential(agent, assistant_message, messages: list, eff
             agent, dispatch, ref,
             scope_block=pc.scope_block,
             messages=messages,
-            remaining_calls=tool_calls[i - 1:],
+            remaining_calls=parsed_calls[i - 1:],
             display_index=i,
             tool_start_time=tool_start_time,
         )
@@ -1951,9 +2109,12 @@ def _execute_tool_calls_sequential(agent, assistant_message, messages: list, eff
                                           budget=_tool_budget, transform_applied=dispatch.transform_applied):
             return
 
-        if agent._interrupt_requested and i < len(tool_calls):
+        if agent._interrupt_requested and i < len(parsed_calls):
             if not _skip_remaining_sequential(
-                agent, messages, tool_calls[i:], effective_task_id,
+                agent,
+                messages,
+                parsed_calls[i:],
+                effective_task_id,
                 notice="remaining tool call(s)",
                 content=f"[Tool execution skipped — {{name}} was not started. {interrupt_skip_wording(agent)}]",
                 flush_stage="skipped tool result",

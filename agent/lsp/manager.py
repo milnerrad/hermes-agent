@@ -35,6 +35,7 @@ logger = logging.getLogger("agent.lsp.manager")
 
 DEFAULT_IDLE_TIMEOUT = 600  # seconds; servers idle for >10min get reaped
 MIN_IDLE_TIMEOUT = 30  # floor for config values; must exceed any per-op wait budget
+DIAGNOSTICS_TIMEOUT_COOLDOWN = 30.0
 
 _Key = tuple[str, str]
 
@@ -195,6 +196,12 @@ class LSPService:
         self._broken: dict[_Key, float] = {}
         self._spawning: dict[_Key, asyncio.Future] = {}
         self._last_used: dict[_Key, float] = {}
+        # A live-but-slow server must not charge every edit the full diagnostics wait.
+        # Values are monotonic retry deadlines; unlike ``_broken``, these pairs recover.
+        self._diagnostics_degraded_until: dict[_Key, float] = {}
+        # An expired cooldown is half-open: exactly one caller may probe while peers skip.
+        self._diagnostics_probe_inflight: set[_Key] = set()
+
         self._state_lock = threading.Lock()
         self._idle_reaper_task: Optional[asyncio.Task] = None
         self._edit_checks = EditChecks()  # loop-thread state of start_edit_check
@@ -471,6 +478,62 @@ class LSPService:
         return edit_check.start(self, file_path, server=resolved.server, pre_text=pre_text, post_text=post_text,
                                 owner=owner, carry=carry)
 
+    def _begin_edit_diagnostics(self, file_path: str, srv: Optional[ServerDef]):
+        """Claim a check's epoch atomically. None means a peer is probing or the pair is cooling down."""
+        key = self._broken_key(srv, file_path) if srv is not None else None
+        now = time.monotonic()
+        with self._state_lock:
+            retry_at = self._diagnostics_degraded_until.get(key) if key is not None else None
+            if key is None or retry_at is None:
+                return key, None
+            if retry_at <= now and key not in self._diagnostics_probe_inflight:
+                self._diagnostics_probe_inflight.add(key)
+                return key, retry_at
+        eventlog.log_degraded_skip(key[0], file_path, max(0.0, retry_at - now))
+        return None
+
+    def _skip_degraded_diagnostics(self, file_path: str) -> bool:
+        return self._begin_edit_diagnostics(file_path, self._server_for(file_path)) is None
+
+    def _degrade_diagnostics(self, file_path: str) -> None:
+        """Open the bounded timeout cooldown for the file's server/workspace pair."""
+        srv = self._server_for(file_path)
+        key = self._broken_key(srv, file_path) if srv is not None else None
+        if key is None:
+            return
+        with self._state_lock:
+            self._diagnostics_degraded_until[key] = time.monotonic() + DIAGNOSTICS_TIMEOUT_COOLDOWN
+            self._diagnostics_probe_inflight.discard(key)
+
+    def _edit_diagnostics_epoch(self, file_path: str):
+        srv = self._server_for(file_path)
+        key = self._broken_key(srv, file_path) if srv is not None else None
+        with self._state_lock:
+            return key, self._diagnostics_degraded_until.get(key) if key is not None else None
+
+    def _finish_edit_diagnostics(self, epoch, success: bool) -> None:
+        key, observed = epoch
+        if key is None:
+            return
+        with self._state_lock:
+            # A concurrent failure opened a newer circuit: this older success cannot close it.
+            if self._diagnostics_degraded_until.get(key) != observed:
+                return
+            self._diagnostics_probe_inflight.discard(key)
+            if success or self._is_broken(key):
+                # Spawn failures and detached clients already have their own retry policy.
+                self._diagnostics_degraded_until.pop(key, None)
+            else:
+                self._diagnostics_degraded_until[key] = time.monotonic() + DIAGNOSTICS_TIMEOUT_COOLDOWN
+
+    def _clear_diagnostics_degraded(self, file_path: str) -> None:
+        srv = self._server_for(file_path)
+        key = self._broken_key(srv, file_path) if srv is not None else None
+        if key is not None:
+            with self._state_lock:
+                self._diagnostics_degraded_until.pop(key, None)
+                self._diagnostics_probe_inflight.discard(key)
+
     def _detach_broken(self, file_path: str, exc: BaseException,
                        srv: Optional[ServerDef] = None) -> Optional[LSPClient]:
         """Mark the file's ``(server_id, root)`` pair broken after an outer timeout/error, drop its
@@ -489,6 +552,8 @@ class LSPService:
             ckey = self._live_key(srv, key[1])
             client = self._clients.pop(ckey, None)
             self._last_used.pop(ckey, None)
+            self._diagnostics_degraded_until.pop(key, None)
+            self._diagnostics_probe_inflight.discard(key)
         if not already_broken:
             eventlog.log_spawn_failed(key[0], key[1], exc)
         return client
@@ -675,6 +740,17 @@ class LSPService:
             clients = [self._clients.pop(key) for key in idle_keys]
             for key in idle_keys:
                 self._last_used.pop(key, None)
+
+            def served_by_reaped_client(key: _Key) -> bool:
+                return any(
+                    key[0] == idle_key[0] and (idle_key[1] == "" or key[1] == idle_key[1])
+                    for idle_key in idle_keys
+                )
+
+            for key in list(self._diagnostics_degraded_until):
+                if served_by_reaped_client(key):
+                    self._diagnostics_degraded_until.pop(key, None)
+                    self._diagnostics_probe_inflight.discard(key)
         if clients:
             eventlog.log_reaped([(c.server_id, c.workspace_root) for c in clients], self._idle_timeout)
             await asyncio.gather(*(client.shutdown() for client in clients), return_exceptions=True)
@@ -721,6 +797,10 @@ class LSPService:
         clients shut down.
         """
         with self._state_lock:
+            for key in list(self._diagnostics_degraded_until):
+                if is_gone(key[1]):
+                    self._diagnostics_degraded_until.pop(key, None)
+                    self._diagnostics_probe_inflight.discard(key)
             dead_keys = [key for key, c in self._clients.items() if all(map(is_gone, c.workspace_folders))]
             clients = [self._clients.pop(key) for key in dead_keys]
             for key in dead_keys:
@@ -747,6 +827,8 @@ class LSPService:
             self._clients.clear()
             self._broken.clear()
             self._last_used.clear()
+            self._diagnostics_degraded_until.clear()
+            self._diagnostics_probe_inflight.clear()
         await asyncio.gather(*(c.shutdown() for c in clients), return_exceptions=True)
 
 

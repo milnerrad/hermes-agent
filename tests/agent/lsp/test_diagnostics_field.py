@@ -63,9 +63,7 @@ def test_write_file_skips_lsp_when_syntax_failed(tmp_path):
 
 
 def test_maybe_lsp_diagnostics_swallows_resolve_failure(tmp_path, monkeypatch):
-    """A workspace-resolution failure (e.g. the process cwd was removed under a running worker)
-    degrades to "no LSP for this write" instead of surfacing as an error from a write that already
-    landed on disk."""
+    """Resolution failure is a visible uncertainty, not a clean verdict or a failed write."""
     fops = ShellFileOperations(LocalEnvironment(cwd=str(tmp_path)))
 
     class FailingService:
@@ -73,7 +71,13 @@ def test_maybe_lsp_diagnostics_swallows_resolve_failure(tmp_path, monkeypatch):
             raise FileNotFoundError(2, "No such file or directory")
 
     monkeypatch.setattr("agent.lsp.get_service", lambda: FailingService())
-    assert fops.linter.lsp_diagnostics(str(tmp_path / "x.py")) == ""
+    path = tmp_path / "x.py"
+    notice = fops.linter.lsp_diagnostics(str(path))
+    assert f"LSP diagnostics unavailable for {path}" in notice
+    assert "NOT verified clean" in notice
+    result = fops.write_file(str(path), "value = 1\n")
+    assert result.error is None and path.read_text() == "value = 1\n"
+    assert result.lsp_diagnostics == notice
 
 
 # ---------------------------------------------------------------------------

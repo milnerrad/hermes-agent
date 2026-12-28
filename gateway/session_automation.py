@@ -402,6 +402,11 @@ def automation_notification_metadata(metadata):
 _DISPLAY_TEXT_LIMIT = 2000
 
 
+def owed_delegation_metadata(metadata):
+    # Only the verified producer path sets this, and only native automation restores it.
+    return {"owed_delegation_update": True} if metadata.get("owed_delegation_update") is True else {}
+
+
 def automation_display_metadata(metadata):
     """Validate a producer's card (an async result, or a liveness tick's one-line receipt): both keys
     or neither, kind from the closed producer set."""
@@ -428,7 +433,7 @@ def automation_display_metadata(metadata):
 # classic resolver (802fd5782f3, fd4e277c849). They are accepted and not persisted (a sibling set in the
 # fingerprint would make the same completion's retry a new identity); execute_admission re-stamps the
 # proof at execution from the target the pre-claim check validated, and the turn's resolver reads it.
-_AUTOMATION_METADATA = frozenset({'gateway_session_key', 'gateway_session_id', 'automation_identities',
+_AUTOMATION_METADATA = frozenset({'owed_delegation_update', 'gateway_session_key', 'gateway_session_id', 'automation_identities',
     'turn_author', 'notification_origin', 'original_trigger_message_id', 'notification_category',
     'display_kind', 'display_text', 'gateway_proven_session_id', 'gateway_completion_ids', 'heartbeat_tick',
     'completion_wakes_parent', 'completion_resumes_parent', 'requester_user_id', 'plugin_card', 'presentation'})
@@ -586,7 +591,7 @@ def snapshot_automation(authority, adapter, event, identity):
         'timestamp': datetime.fromtimestamp(0, UTC).isoformat(),
         'event': {'message_id': identity}, 'provenance': provenance,
         'automation': {'identity': identity, 'owner': owner}}
-    envelope['automation'].update(notification)
+    envelope['automation'].update(notification | owed_delegation_metadata(event.metadata))
     if getattr(event, '_heartbeat_session_id', None):
         envelope['automation']['heartbeat'] = event._heartbeat_session_id
     identities = event.metadata.get('automation_identities')
@@ -629,10 +634,12 @@ def goal_wake_round(request_id):
         parts = json.loads(request_id) if isinstance(request_id, str) and request_id.startswith('[') else None
     except ValueError:
         return False, None
+    if isinstance(parts, list) and len(parts) == 4 and parts[0] == GOAL_WAKE:
+        return True, None
     if not isinstance(parts, list) or len(parts) != 3 or parts[0] != GOAL_WAKE or not isinstance(parts[2], str):
         return False, None
     head, sep, _nonce = parts[2].partition(':')
-    return True, head if sep else None
+    return True, head if sep and head != 'decision' else None
 
 
 def queued_goal_wakes(rows, route, round_key=None):
@@ -913,19 +920,33 @@ def _local_owner(authority, session_key):
     return None
 
 
-async def _reset_and_retarget_local(authority, runner, session_key, old_session_id, owner):
-    """A LOCAL route (the Bot Chat ``hermes peer dm`` lands in) keeps its FIFO owner across the
-    reset, so nothing moves between FIFOs. Its queued automation rows (a DM that arrived while the
-    exhausted turn ran) still name the pre-reset transcript and are retargeted at the fresh one,
-    in the same ordered worker step as the rotation; left stale, the drain refuses them
-    (``admission_conflict``) and the Bot Chat's FIFO pauses for good, across restarts."""
+async def _reset_and_retarget_local(authority, runner, session_key, old_session_id, owner, *, deferred_generation):
+    """A LOCAL route keeps its FIFO owner across a reset. Deferred exhaustion resets require
+    a fresh no-owned-work verdict in admission order; other callers retain the existing behavior
+    of retargeting queued automation in the same ordered write as rotation."""
     from gateway.session_runtime_workers import tracked_write
     live = authority.sessions[owner.session_id]
     store = authority_persistence(authority)
 
+    def still_current():
+        return (not authority.retiring and authority.sessions.get(owner.session_id) is live
+                and live.route == session_key and runner._is_session_run_current(session_key, deferred_generation))
+
+    async def can_reset():
+        # Automation admissions share this write order. A proof before acquiring its lock could
+        # still miss a producer whose earlier admission has not committed yet.
+        from gateway.session_exhaustion import has_owned_work
+        return still_current() and not await has_owned_work(runner, old_session_id)
+
     def rotate_and_retarget():
         old_targets = store.lineage.lineage(old_session_id) or [old_session_id]
-        entry = runner.session_store.reset_session(session_key)
+        if deferred_generation is None:
+            entry = runner.session_store.reset_session(session_key)
+        else:
+            # The proof suspended on storage; check the generation again and compare the exact
+            # route target under the store's lock, so a changed route cannot be reset by this turn.
+            entry = runner.session_store.reset_session(
+                session_key, _guard=lambda current: current.session_id == old_session_id and still_current())
         if entry is None or entry.session_id in old_targets:
             return entry, []
         return entry, store.admissions.retarget_local_automation(
@@ -933,13 +954,17 @@ async def _reset_and_retarget_local(authority, runner, session_key, old_session_
             principal_id='automation:' + session_key, old_targets=old_targets, new_target=entry.session_id)
 
     async with live.mutation_lock:
-        entry, moved = await tracked_write(authority, rotate_and_retarget, ordered=True)
+        result = await tracked_write(authority, rotate_and_retarget, ordered=True,
+                                     before=can_reset if deferred_generation is not None else None)
+    if result is None:
+        return None
+    entry, moved = result
     if moved:
         authority._publish_pending(owner)
     return entry
 
 
-async def reset_and_rehome_messages(runner, session_key, old_session_id):
+async def reset_and_rehome_messages(runner, session_key, old_session_id, *, deferred_generation=None):
     """The compression-exhaustion auto-reset: rotate the route to a fresh session and move the old
     owner's still-queued native ``messaging:*`` rows onto it, same order and request ids. Left
     behind they pause the old FIFO (``admission_conflict``) and never run, while a later message
@@ -960,7 +985,10 @@ async def reset_and_rehome_messages(runner, session_key, old_session_id):
     live = authority.sessions.get(old.session_id) if old and old_session_id else None
     local = _local_owner(authority, session_key) if authority else None
     if local is not None:
-        return await _reset_and_retarget_local(authority, runner, session_key, old_session_id, local), lambda: None
+        return await _reset_and_retarget_local(
+            authority, runner, session_key, old_session_id, local, deferred_generation=deferred_generation), lambda: None
+    if deferred_generation is not None:
+        return None, lambda: None  # A deferred LOCAL reset cannot fall through to another route.
     if old is None or live is None:
         return await runner.async_session_store.reset_session(session_key), lambda: None
     source_id, source_held = old.session_id, live.held_requests
@@ -1032,6 +1060,46 @@ async def reset_and_rehome_messages(runner, session_key, old_session_id):
     return entry, release
 
 
+def goal_wake_pin(row):
+    """Identify only private automation rows, never human text or provider IDs."""
+    descriptor = _descriptor(row['payload'])
+    if not descriptor or descriptor.get('identity') != row['request_id']:
+        return None
+    identity = next(iter(_identities([row['request_id']])), [])
+    if (identity[:1] != ['goal-continuation'] or len(identity) < 2
+            or row['principal_id'] != 'automation:' + str(identity[1])):
+        return None
+    if len(identity) == 4:  # prior revision-pinned format
+        return tuple(identity[1:])
+    if len(identity) == 3 and isinstance(identity[2], str):
+        _, sep, value = identity[2].partition(':pin:')
+        if sep:
+            pair = next(iter(_identities([value])), [])
+            if len(pair) == 2 and all(isinstance(v, str) and v for v in pair):
+                return identity[1], *pair
+    return ()  # never act on an unverified historical decision
+
+
+def goal_wake_current(runner, source, pin):
+    """Revalidate the exact judged session and committed decision, not just active status."""
+    from gateway.session_authorities import active_authority
+    from gateway.session_detached import route_entry
+    from hermes_cli.goals import load_goal
+    from agent.estop import paused_reply
+    if len(pin) != 3 or paused_reply() is not None:
+        return False
+    key, sid, revision = pin
+    authority = active_authority(runner)
+    if runner._session_key_for_source(source) != key:
+        return False
+    entry = (route_entry(authority, key) if authority is not None else
+             runner.session_store.lookup_by_session_key(key))
+    if entry is None or entry.session_id != sid or entry.suspended:
+        return False
+    state = load_goal(sid)
+    return bool(state and state.status == 'active' and state.revision == revision)
+
+
 def route_wake_identity(runner, source, producer, request_id=None) -> str:
     """The admission identity (its ``request_id``, and the admitted turn's ``message_id``) that
     ``admit_route_wake`` gives a *producer* wake for ``source``'s route."""
@@ -1058,7 +1126,27 @@ async def admit_route_wake(runner, adapter, source, text, producer, metadata=Non
     entry = route_entry(authority, key) if authority is not None else None
     if authority is None or entry is None:
         return False
+    metadata = dict(metadata or {})
+    replaces = None
+    if producer == GOAL_WAKE and 'goal_revision' in metadata:
+        revision = metadata.pop('goal_revision')
+        stop_epoch = metadata.pop('goal_stop_epoch', stop_epoch)
+        sid = metadata.get('gateway_session_id')
+        if not revision or sid != entry.session_id or stop_epoch != authority.route_epoch(key):
+            return False
+        # Coalescing into an older revision would discard the only executable wake.
+        # Atomically supersede the stale queued wake; never replace a started turn.
+        if request_id:
+            rows = await authority_persistence(authority).aio.admissions.list(session_id=_route_owner(authority, entry))
+            waiting = queued_goal_wakes(rows, key, request_id)
+            if waiting:
+                replaces = waiting[0].admission_id
+        # Keep the upstream round prefix; the decision, not a random nonce, owns this wake.
+        request_id = (request_id or 'decision') + ':pin:' + json.dumps([sid, revision], separators=(',', ':'))
     identity = route_wake_identity(runner, source, producer, request_id)
+    if replaces is not None and waiting[0].request_id == identity:
+        replaces = None  # exact replay, including the original fingerprint check
+    replacement = {'replaces': replaces} if replaces is not None else {}
     if source.platform == Platform.LOCAL or detached_route_of(source):
         # A local route (or a conversation its chat moved past, answered by its app viewers) has no
         # messaging provenance to borrow: its wake rides local_automation_v1 on the live session's own
@@ -1071,9 +1159,11 @@ async def admit_route_wake(runner, adapter, source, text, producer, metadata=Non
                              message_id=identity, metadata={'gateway_session_key': key,
                                                             'gateway_session_id': entry.session_id,
                                                             **(metadata or {})})
+        if stop_epoch is not None:
+            event._stop_epoch = stop_epoch
         event._heartbeat_session_id = heartbeat_session_id
         restore_origin(event, {'identity': identity})
-        await authority.admit_automation(adapter, event, identity, replay=replay, coalesce=coalesce)
+        await authority.admit_automation(adapter, event, identity, replay=replay, coalesce=coalesce, **replacement)
         return True
     from gateway.session_envelope import restore_native
     envelope = committed_route_envelope(authority, entry)
@@ -1091,5 +1181,5 @@ async def admit_route_wake(runner, adapter, source, text, producer, metadata=Non
     # A heartbeat-form wake (``/loop … --later --forever``) delivers as quietly as a heartbeat did.
     event._heartbeat_session_id = heartbeat_session_id
     restore_origin(event, {'identity': identity})
-    await authority.admit_automation(adapter, event, identity, replay=replay, coalesce=coalesce)
+    await authority.admit_automation(adapter, event, identity, replay=replay, coalesce=coalesce, **replacement)
     return True

@@ -7,9 +7,8 @@ fail-closed boundary:
   ``PreflightCompressionTimedOut`` before the loop starts).
 - These tests pin the two consumers unique to #98741: the provider-overflow
   recovery path must not re-enter compression / re-send the unchanged request
-  once the wait budget was spent (keeping the session intact, without
-  ``compression_exhausted``), and the mid-turn pre-API pass must end the turn
-  with the typed ``compression_exhausted`` recovery contract.
+  once the wait budget was spent, and the mid-turn pre-API pass must end the
+  turn with a retryable timeout while preserving the session and accepted input.
 """
 
 from __future__ import annotations
@@ -113,8 +112,9 @@ def test_overflow_recovery_timeout_ends_turn_without_provider_reentry():
     assert agent.client.chat.completions.create.call_count == 1
     assert result["failed"] is True
     assert result["completed"] is False
-    # A summariser timeout is not proof the session cannot shrink: the gateway keeps it.
-    assert not result.get("compression_exhausted")
+    assert not result.get("compression_exhausted", False)
+    assert result["failure_reason"] == "context_compression_timeout"
+    assert result["failure_retryable"] is True
 
 
 def test_pre_api_compression_timeout_is_typed_terminal():
@@ -151,8 +151,6 @@ def test_pre_api_compression_timeout_is_typed_terminal():
 
     agent._compress_context = _timed_out
 
-    from agent.turn_context import PreflightCompressionTimedOut
-
     history = [
         {"role": "user", "content": "old request"},
         {"role": "assistant", "content": "old response"},
@@ -162,19 +160,14 @@ def test_pre_api_compression_timeout_is_typed_terminal():
         patch.object(agent, "_save_trajectory"),
         patch.object(agent, "_cleanup_task_resources"),
     ):
-        # The turn-start boundary (#98424) may fire first and raise; both
-        # outcomes satisfy the invariant under test: the unchanged oversized
-        # request never reaches the provider after a host timeout.
-        try:
-            result = agent.run_conversation(
-                "continue", conversation_history=history
-            )
-        except PreflightCompressionTimedOut:
-            result = None
+        result = agent.run_conversation("continue", conversation_history=history)
 
     assert compression_calls == [1]
     agent.client.chat.completions.create.assert_not_called()
-    if result is not None:
-        assert result["failed"] is True
-        assert result["compression_exhausted"] is True
-        assert result["turn_exit_reason"] == "context_compression_timeout"
+    assert result["failed"] is True
+    assert not result.get("compression_exhausted", False)
+    assert result["failure_reason"] == "context_compression_timeout"
+    assert result["failure_retryable"] is True
+    assert result["turn_exit_reason"] == "context_compression_timeout"
+    assert result["messages"][-1]["role"] == "user"
+    assert result["messages"][-1]["content"] == "continue"

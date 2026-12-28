@@ -383,6 +383,20 @@ async def _execute_claimed(authority, ref, row):
     # receipted before any drain and is never re-sent, so a drain starting now runs it rather than
     # answering it with the drain notice and settling it completed unrun (#138123, authority route).
     event._admitted_before_drain = event.internal is True
+    from gateway.session_automation import goal_wake_pin
+    goal_pin = goal_wake_pin(row)
+    if goal_pin is not None:
+        event._goal_continuation_pin = goal_pin
+        from gateway.session_automation import goal_wake_round
+        event._goal_round = goal_wake_round(row['request_id'])[1]
+        # Messaging continuations used to enter via the ordinary adapter path.
+        # Keep its authorization, emergency stop and inbound guards, even though
+        # the private envelope provides durable producer identity.
+        from gateway.config import Platform
+        from gateway.session_detached import detached_route_of
+        if event.source.platform != Platform.LOCAL and not detached_route_of(event.source):
+            event.internal = False
+        event.inherit_channel_pin = True
     # Only an adapter task awaiting a native waiter drains the adapter's pending slot after this turn;
     # a relay or restart-recovered row has none, so nothing may be parked there for it (#137565).
     event._adapter_drains_after = native
@@ -442,7 +456,10 @@ async def _execute_claimed(authority, ref, row):
                 # Trusted execution, but the caller's own prompt: its row paints as the caller's words.
                 from session_rules.display_kinds import PRESENTATION_KEY, USER_PRESENTATION
                 event.metadata = {**(event.metadata or {}), PRESENTATION_KEY: USER_PRESENTATION}
-            with _adapter_turn(authority.runner._adapter_for_source(event.source), event), \
+            # The executing transport owns extraction policy even if reconnect removes it
+            # while inference runs. Never discard a settled no-waiter reply for that reason.
+            executing_adapter = authority.runner._adapter_for_source(event.source) if not is_api else None
+            with _adapter_turn(executing_adapter, event), \
                     _wait_evidence(authority, ref, row, live.source, event):
                 response = await authority.runner._handle_message(event)
             result = captured.get('terminal_result', captured.get('result'))
@@ -466,13 +483,21 @@ async def _execute_claimed(authority, ref, row):
             from hermes_cli.provider_auth_monitor import notify_failed_turn_result
             notify_failed_turn_result(result)
             if not is_api and response:
-                adapter = authority.runner._adapter_for_source(event.source)
+                current_adapter = authority.runner._adapter_for_source(event.source)
+                native_reply = 'native_text_v1' in row['payload']
+                adapter = ((executing_adapter or current_adapter) if native_reply
+                           else (current_adapter or executing_adapter))
+                # Keep the executing adapter's extraction policy and the recovery decision across
+                # settlement. A reconnect before delivery must not turn a retained native reply
+                # back into an ordinary send that skips current authorization and durable media.
+                # None leaves native-envelope-free callers on their existing delivery path.
+                handoff = current_adapter is not adapter if native_reply else None
                 if adapter is not None:
                     # A recovered turn with no live delivery waiter: the drain sends this only after
                     # it commits the terminal outcome (deliver_settled), so a failed settlement never
                     # leaves an externally answered admission started -> unknown. A live waiter
                     # sends its own; the record only outlives a settlement fenced unknown.
-                    delivery = (adapter, event, live.route, response, home)
+                    delivery = (adapter, event, live.route, response, home, handoff)
                     if native:
                         waiter_replies(authority)[row['admission_id']] = delivery
                     else:
@@ -641,11 +666,17 @@ async def deliver_settled(authority, admission_id):
         # Settled with nothing (left) to send: its reply streamed, or it had none.
         await close_settled_turn(authority, admission_id)
         return
-    adapter, event, session_key, response, home = delivery
+    adapter, event, session_key, response, home, *transport_hint = delivery
+    handoff = transport_hint[0] if transport_hint else None
     delivered = False
     try:
         with await _execution_scope(authority, home), _adapter_turn(adapter, event):
-            delivered = await deliver_response(adapter, event, session_key, response)
+            current_adapter = authority.runner._adapter_for_source(event.source)
+            if handoff is not None and (handoff or current_adapter is not adapter):
+                from gateway.session_deferred_delivery import record_deferred_reply
+                await record_deferred_reply(authority, admission_id, adapter, event, session_key, response)
+            else:
+                delivered = await deliver_response(adapter, event, session_key, response)
     except Exception:
         logger.exception('Delivery of settled admission %s failed', admission_id)
     finally:

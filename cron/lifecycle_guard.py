@@ -276,6 +276,11 @@ _LAUNCHCTL_LIFECYCLE_VERBS_RE = re.compile(
 _HERMES_GATEWAY_LABEL_RE = re.compile(r"(?i)\bhermes[.\-]?gateway\b")
 
 _SHELL_EXECUTABLES = frozenset({"sh", "bash", "dash", "ksh", "zsh"})
+_HEREDOC_DATA_SINK_EXECUTABLES = frozenset({"cat"})
+_HEREDOC_NON_SHELL_EXECUTABLES = frozenset(
+    {"node", "nodejs", "deno", "bun", "ruby", "perl", "php", "lua", "r", "rscript"}
+)
+_PYTHON_EXECUTABLE = re.compile(r"(?i)^python(?:\d+(?:\.\d+)*)?$")
 _SHELL_OPTIONS_WITH_VALUES = frozenset({"-O", "+O", "-o", "+o"})
 _SHELL_COMMAND_FLAGS = {"-c", "--command"}
 _MAX_REFERENCED_SCRIPT_BYTES = 1024 * 1024
@@ -405,18 +410,8 @@ def contains_gateway_lifecycle_command(text: str) -> bool:
     """
     if not text:
         return False
-    # Provably inert heredoc bodies (quoted delimiter, data-sink consumer like `cat > f <<'EOF'`)
-    # are documentation, not commands. The stripper fails open on ANY ambiguity (unquoted delimiter,
-    # shell consumer, unterminated body), so executable heredocs are still scanned.
-    # Heredoc bodies that are provably inert data (quoted delimiter, data-sink consumer like `cat > file
-    # <<'EOF'`) are masked before scanning (#88336): a runbook line "a human can run: hermes gateway
-    # restart" inside such a body is documentation, not a command this shell will execute.
-    # ``mask_code_consumers=False`` keeps python/osascript bodies visible: their payload reaches a
-    # shell at runtime (``os.system``, ``do shell script``), so masking it here would let an inline
-    # lifecycle command hide in the blanked body (#127698).
-    from approval.detection.shell_heredoc import strip_inert_heredoc_bodies
-
-    text = strip_inert_heredoc_bodies(text, mask_code_consumers=False)
+    # Mask plain quoted data sinks only. Code consumers and uncertain receivers remain visible.
+    text = _mask_lifecycle_heredocs(text, mask_code_consumers=False)
     normalized = _SHELL_LINE_CONTINUATION.sub(" ", text)
     if _GATEWAY_LIFECYCLE_PATTERN.search(normalized):
         return True
@@ -459,9 +454,7 @@ def first_gateway_lifecycle_match(text: str) -> Optional[str]:
     Covers the raw and shell-tokenized regex passes; None when only the profile-flag, split-label
     launchctl or interpreter-kill pass fired (callers then fall back to a generic message).
     """
-    from approval.detection.shell_heredoc import strip_inert_heredoc_bodies
-
-    normalized = _SHELL_LINE_CONTINUATION.sub(" ", strip_inert_heredoc_bodies(text or ""))
+    normalized = _SHELL_LINE_CONTINUATION.sub(" ", _mask_lifecycle_heredocs(text or "", mask_code_consumers=False))
     match = _GATEWAY_LIFECYCLE_PATTERN.search(normalized)
     if match:
         return match.group(0)
@@ -557,7 +550,6 @@ class _LifecycleScanBudget:
         if not written_body:
             self.accepted_texts.add(text)
         return True
-
     def charge_path(self) -> bool:
         """Charge one unique referenced path before any local/remote read."""
         if self.paths_remaining <= 0:
@@ -613,36 +605,80 @@ def _refuse_unreadable(budget: _LifecycleScanBudget, path: Path, reason: str) ->
 
 # --- shell tokenization -----------------------------------------------------------------------
 
-def _split_logical_lines(text: str) -> list[str]:
-    """Split on newlines outside quotes (a quoted newline is data, not a separator); honors
-    escapes."""
-    lines: list[str] = []
-    current: list[str] = []
-    in_single = in_double = escape = False
-    for ch in text:
-        if escape:
-            escape = False
-        elif ch == "\\":
-            escape = True
-        elif ch == "'" and not in_double:
-            in_single = not in_single
-        elif ch == '"' and not in_single:
-            in_double = not in_double
-        elif ch == "\n" and not in_single and not in_double:
-            lines.append("".join(current))
-            current = []
+def _iter_single_quote_logical_lines(command: str) -> Iterator[tuple[str, bool]]:
+    """Join multiline quoted data, preserving literal backslashes inside single quotes.
+
+    Signal double-quoted newlines so substitutions still get a physical-line scan.
+    Mask real comments here so ``shlex`` preserves hashes inside words as data.
+    """
+    masked = list(command)
+    start = 0
+    multiline_double = False
+    single_quoted = False
+    double_quoted = False
+    escaped = False
+    comment = False
+    word_start = True
+
+    for index, char in enumerate(command):
+        if comment:
+            if char == "\n":
+                comment = False
+                word_start = True
+                yield "".join(masked[start : index + 1]), multiline_double
+                start, multiline_double = index + 1, False
+            else:
+                masked[index] = " "
             continue
-        current.append(ch)
-    if current:
-        lines.append("".join(current))
-    return lines
+        if single_quoted:
+            if char == "'":
+                single_quoted = False
+            continue
+        if escaped:
+            escaped = False
+            word_start = False
+            continue
+        if char == "\\":
+            escaped = True
+            word_start = False
+            continue
+        if double_quoted:
+            if char == '"':
+                double_quoted = False
+            elif char == "\n":
+                multiline_double = True
+            continue
+        if char == "#" and word_start:
+            comment = True
+            masked[index] = " "
+            continue
+        if char == "'":
+            single_quoted = True
+            word_start = False
+            continue
+        if char == '"':
+            double_quoted = True
+            word_start = False
+            continue
+        if char == "\n":
+            yield "".join(masked[start : index + 1]), multiline_double
+            start, multiline_double = index + 1, False
+            word_start = True
+            continue
+        if char.isspace() or char in _CONTROL_CHARS:
+            word_start = True
+        else:
+            word_start = False
+
+    if start < len(command):
+        yield "".join(masked[start:]), multiline_double
 
 
 def _shlex_tokens(line: str, punctuation_chars: str = ";&|()") -> list[str]:
-    """POSIX-tokenize one shell line, honoring quotes and `#` comments; raises ValueError."""
+    """POSIX-tokenize a shell line; callers mask comments if needed. Raises ValueError."""
     lexer = shlex.shlex(line, posix=True, punctuation_chars=punctuation_chars)
     lexer.whitespace_split = True
-    lexer.commenters = "#"
+    lexer.commenters = ""
     return list(lexer)
 
 
@@ -665,18 +701,23 @@ def _split_segments(tokens: list[str], *, keep_controls: bool = False) -> Iterat
 
 def _iter_command_segments(command: str) -> Iterator[list[str]]:
     """Yield shell-tokenized command segments per logical line; a line shlex rejects (unbalanced
-    quotes) falls back to per-physical-line tokenization."""
-    for line in _split_logical_lines(command.replace("\\\n", "")):
+    quotes) falls back to per-physical-line tokenization. Multiline single quotes remain one inert
+    argument; multiline double quotes stay line-wise so substitutions cannot hide."""
+    for line, multiline_double in _iter_single_quote_logical_lines(command.replace("\\\n", "")):
         try:
             tokens = _shlex_tokens(line)
         except ValueError:
+            tokens = None
+        if tokens is not None:
+            yield from _split_segments(tokens)
+        # Keep upstream's complete argv (including multiline double-quoted sh -c
+        # payloads) AND the physical view for substitutions inside double quotes.
+        if tokens is None or multiline_double:
             for physical_line in line.splitlines():
                 try:
                     yield from _split_segments(_shlex_tokens(physical_line))
                 except ValueError:
                     continue
-            continue
-        yield from _split_segments(tokens)
 
 
 def _executable_name(token: str) -> str:
@@ -728,6 +769,389 @@ def _executed_command_index(segment: list[str]) -> Optional[int]:
         return None
     index = _peel_transparent_prefixes(segment, index)
     return index if index < len(segment) else None
+
+
+def _classify_heredoc_receiver(receiver: Optional[str]) -> str:
+    """Classify a heredoc receiver for referenced-shell traversal."""
+    if not receiver or "/" in receiver:
+        # An arbitrary path can be named ``python3`` while actually being a
+        # shell script. Only a plain command name is eligible for exemption.
+        return "unknown"
+    name = receiver.lower()
+    if name in _SHELL_EXECUTABLES:
+        return "shell"
+    if name in _HEREDOC_DATA_SINK_EXECUTABLES:
+        return "data_sink"
+    if _PYTHON_EXECUTABLE.fullmatch(name) or name in _HEREDOC_NON_SHELL_EXECUTABLES:
+        return "non_shell"
+    return "unknown"
+
+
+def _heredoc_receiver(fragment: str) -> Optional[str]:
+    """Return the executable receiving a heredoc in one shell segment."""
+    # Only the first segment can be the receiver. In particular, shlex splits the
+    # ampersand in 2>&1; the fd after it is not a new owner. Wrapper peeling here
+    # cannot grant a mask: the shared scanner must independently allow the syntax.
+    segment = next(_iter_command_segments(fragment), [])
+    index = _executed_command_index(segment)
+    return segment[index] if index is not None else None
+
+
+def _mask_inert_shell_text(text: str) -> str:
+    """Neutralize quoted text and comments before shell-syntax regexes.
+
+    Quote contents become ``x`` rather than whitespace so a quoted argument
+    still occupies one token (important for ``hash -p '/path' name``).  Newline
+    positions are retained for command-boundary-aware patterns.
+    """
+    masked = list(text)
+    quote: Optional[str] = None
+    escaped = False
+    comment = False
+    word_start = True
+
+    for index, char in enumerate(text):
+        if comment:
+            if char == "\n":
+                comment = False
+                word_start = True
+            else:
+                masked[index] = " "
+            continue
+        if quote is not None:
+            if char == "\n":
+                continue
+            masked[index] = "x"
+            if quote == '"' and escaped:
+                escaped = False
+                continue
+            if quote == '"' and char == "\\":
+                escaped = True
+                continue
+            if char == quote:
+                quote = None
+            continue
+        if escaped:
+            escaped = False
+            word_start = False
+            continue
+        if char == "\\":
+            escaped = True
+            word_start = False
+            continue
+        if char in {"'", '"'}:
+            quote = char
+            word_start = False
+            masked[index] = "x"
+            continue
+        if char == "#" and word_start:
+            comment = True
+            masked[index] = " "
+            continue
+        if char == "\n" or char.isspace() or char in _CONTROL_CHARS:
+            word_start = True
+        else:
+            word_start = False
+
+    return "".join(masked)
+
+
+def _heredoc_receiver_is_overridden(prefix: str, receiver: Optional[str]) -> bool:
+    """Return whether earlier syntax overrides a plain receiver command.
+
+    Shell functions and aliases take precedence over PATH lookup. A command
+    named ``python3`` is therefore not evidence of Python when the same outer
+    line defines or aliases that name before the heredoc invocation.
+    """
+    if not receiver or "/" in receiver:
+        return True
+    syntax = _mask_inert_shell_text(prefix)
+    name = re.escape(receiver)
+    function_pattern = re.compile(
+        rf"(?:^|[;&|(){{}}\n])\s*(?:"
+        rf"function\s+{name}(?:\s*\(\s*\))?"
+        rf"|{name}\s*\(\s*\)"
+        rf")(?=\s|$)"
+    )
+    alias_pattern = re.compile(
+        rf"(?:^|[;&|(){{}}\n])\s*alias\s+{name}\s*="
+    )
+    path_assignment_pattern = re.compile(
+        r"(?:^|[;&|(){}\n])\s*(?:export\s+)?PATH\s*="
+    )
+    hash_override_pattern = re.compile(
+        rf"(?:^|[;&|(){{}}\n])\s*(?:builtin\s+)?hash\s+-p\s+\S+\s+{name}(?:\s|$)"
+    )
+    dynamic_shell_state_pattern = re.compile(
+        r"(?:^|[;&|(){}\n])\s*(?:(?:source|\.)\s+|eval(?:\s|$))"
+    )
+    return bool(
+        function_pattern.search(syntax)
+        or alias_pattern.search(syntax)
+        or path_assignment_pattern.search(syntax)
+        or hash_override_pattern.search(syntax)
+        or dynamic_shell_state_pattern.search(syntax)
+    )
+
+
+def _mask_lifecycle_heredocs(command: str, *, mask_code_consumers: bool = True) -> str:
+    """Apply the shared mask only to receivers the lifecycle guard also recognizes."""
+    from approval.detection.shell_heredoc import strip_inert_heredoc_bodies
+
+    def receiver_is_inert(prefix: str, owner: str) -> bool:
+        segment = next(_iter_command_segments(owner), [])
+        index = _executed_command_index(segment)
+        if index is None:
+            return False
+        receiver = segment[index]
+        kind = _classify_heredoc_receiver(receiver)
+        if kind not in {"data_sink", "non_shell"} or not receiver:
+            return False
+        prefix = prefix.replace("\\\n", "")
+        owner = owner.replace("\\\n", "")
+        if _heredoc_receiver_is_overridden(prefix, receiver):
+            return False
+        # Only plain cat can hide content from the direct scan. Value-only wrappers
+        # and text filters are useful for Python's *walk* view, never proof of inert
+        # documentation. Check their names for overrides as well as the receiver.
+        wrappers = [word for word in segment[:index] if not _ENV_ASSIGNMENT.match(word)]
+        tail = prefix.rpartition(owner)[2]
+        if kind == "data_sink":
+            return receiver == "cat" and index == 0 and not tail
+        if any("/" in word for word in wrappers) or any(word.startswith("PATH=") for word in segment[:index]):
+            return False
+        names = {word for word in wrappers if word in _TRANSPARENT_COMMAND_PREFIXES}
+        names.update(part[0] for part in _iter_command_segments(tail))
+        return not any(_heredoc_receiver_is_overridden(prefix, name) for name in names)
+
+    return strip_inert_heredoc_bodies(
+        command, mask_code_consumers=mask_code_consumers, receiver_is_inert=receiver_is_inert,
+    )
+
+
+def _iter_heredoc_declarations(
+    line: str,
+    *,
+    prior_outer_text: str = "",
+) -> Iterator[tuple[str, bool, str, bool]]:
+    """Yield heredoc metadata for one outer-shell line.
+
+    The final flag records whether any part of the delimiter word was quoted.
+    Only quoted non-shell heredocs are provably inert shell data: unquoted
+    bodies still perform command substitution before reaching the receiver.
+    """
+    quote: Optional[str] = None
+    escaped = False
+    segment_start = 0
+    index = 0
+    while index < len(line):
+        char = line[index]
+        if escaped:
+            escaped = False
+            index += 1
+            continue
+        if char == "\\" and quote != "'":
+            escaped = True
+            index += 1
+            continue
+        if quote is not None:
+            if char == quote:
+                quote = None
+            index += 1
+            continue
+        if char in {"'", '"'}:
+            quote = char
+            index += 1
+            continue
+        if char == "#" and (index == 0 or line[index - 1].isspace()):
+            break
+        if char in _CONTROL_CHARS:
+            segment_start = index + 1
+            index += 1
+            continue
+        if not line.startswith("<<", index) or line.startswith("<<<", index):
+            index += 1
+            continue
+
+        cursor = index + 2
+        strip_tabs = False
+        if cursor < len(line) and line[cursor] == "-":
+            strip_tabs = True
+            cursor += 1
+        while cursor < len(line) and line[cursor] in " \t":
+            cursor += 1
+        if cursor >= len(line) or line[cursor] in "\r\n;&|()<>":
+            index += 2
+            continue
+
+        delimiter_chars: list[str] = []
+        delimiter_quoted = False
+        delimiter_quote: Optional[str] = None
+        ansi_c_quote = False
+        unsupported_ansi_escape = False
+        while cursor < len(line):
+            current = line[cursor]
+            if delimiter_quote is not None:
+                if current == delimiter_quote:
+                    delimiter_quote = None
+                    ansi_c_quote = False
+                    cursor += 1
+                    continue
+                if ansi_c_quote and current == "\\":
+                    # Bash $'...' applies ANSI-C escape decoding. Rather than
+                    # guess the resulting delimiter, leave escaped forms to
+                    # the conservative outer-shell scanner below.
+                    unsupported_ansi_escape = True
+                if (
+                    delimiter_quote == '"'
+                    and current == "\\"
+                    and cursor + 1 < len(line)
+                    and line[cursor + 1] in {'"', "\\", "$", "`"}
+                ):
+                    cursor += 1
+                    current = line[cursor]
+                delimiter_chars.append(current)
+                cursor += 1
+                continue
+            if current.isspace() or current in ";&|()<>":
+                break
+            if (
+                current == "$"
+                and cursor + 1 < len(line)
+                and line[cursor + 1] in {"'", '"'}
+            ):
+                delimiter_quoted = True
+                delimiter_quote = line[cursor + 1]
+                ansi_c_quote = delimiter_quote == "'"
+                cursor += 2
+                continue
+            if current in {"'", '"'}:
+                delimiter_quoted = True
+                delimiter_quote = current
+                cursor += 1
+                continue
+            if current == "\\" and cursor + 1 < len(line):
+                delimiter_quoted = True
+                cursor += 1
+                current = line[cursor]
+            delimiter_chars.append(current)
+            cursor += 1
+
+        if delimiter_quote is not None or unsupported_ansi_escape:
+            # Malformed or escape-bearing ANSI-C quoted delimiter: leave the
+            # line to the existing conservative shell scanner rather than
+            # guessing its resulting delimiter.
+            index += 2
+            continue
+        delimiter = "".join(delimiter_chars)
+
+        if delimiter:
+            receiver = _heredoc_receiver(line[segment_start:index])
+            receiver_kind = (
+                "unknown"
+                if _heredoc_receiver_is_overridden(
+                    prior_outer_text + line[:index], receiver
+                )
+                else _classify_heredoc_receiver(receiver)
+            )
+            yield (
+                delimiter,
+                strip_tabs,
+                receiver_kind,
+                delimiter_quoted,
+            )
+        index = max(cursor, index + 2)
+
+
+def _split_outer_shell_and_heredocs(
+    command: str,
+) -> tuple[str, list[tuple[str, str, bool]]]:
+    """Separate outer shell text from heredoc bodies for shell-only traversal.
+
+    Declarations are consumed in shell order. The original command remains
+    untouched for the direct lifecycle scan. Unterminated recognized heredocs
+    consume the remainder as their body; malformed declarations fall back to
+    the existing conservative outer-shell scan.
+    """
+    lines = command.splitlines(keepends=True)
+    if not lines:
+        return command, []
+
+    outer_lines: list[str] = []
+    heredocs: list[tuple[str, str, bool]] = []
+    line_index = 0
+    while line_index < len(lines):
+        line = lines[line_index]
+        line_index += 1
+        # Backslash-newline is removed before shell parsing, including inside
+        # a delimiter word (``<<P\\`` + ``Y`` declares delimiter ``PY``).
+        # Join only outer-shell continuation lines; heredoc body lines are
+        # consumed below without this normalization.
+        while line_index < len(lines):
+            if line.endswith("\\\r\n"):
+                line = line[:-3] + lines[line_index]
+            elif line.endswith("\\\n"):
+                line = line[:-2] + lines[line_index]
+            else:
+                break
+            line_index += 1
+        if "<<" not in line:
+            outer_lines.append(line)
+            continue
+        prior_outer_text = "".join(outer_lines)
+        outer_lines.append(line)
+        declarations = list(
+            _iter_heredoc_declarations(
+                line,
+                prior_outer_text=prior_outer_text,
+            )
+        )
+        for delimiter, strip_tabs, receiver_kind, delimiter_quoted in declarations:
+            body_lines: list[str] = []
+            while line_index < len(lines):
+                candidate = lines[line_index].rstrip("\r\n")
+                if strip_tabs:
+                    candidate = candidate.lstrip("\t")
+                if candidate == delimiter:
+                    line_index += 1
+                    break
+                body_lines.append(lines[line_index])
+                line_index += 1
+            heredocs.append(
+                (receiver_kind, "".join(body_lines), delimiter_quoted)
+            )
+    return "".join(outer_lines), heredocs
+
+
+def _iter_backtick_payloads(text: str) -> Iterator[str]:
+    """Yield legacy command substitutions from an expanding heredoc body.
+
+    Heredoc bodies are not parsed as ordinary shell quoting: in an unquoted
+    heredoc, every unescaped backtick can start/end command substitution even
+    when surrounded by quote-looking data. Preserve escaped characters inside
+    each payload and ignore an unmatched opener, which the shell itself treats
+    as a syntax error rather than executable content.
+    """
+    payload: Optional[list[str]] = None
+    escaped = False
+    for char in text:
+        if escaped:
+            if payload is not None:
+                payload.extend(("\\", char))
+            escaped = False
+            continue
+        if char == "\\":
+            escaped = True
+            continue
+        if char == "`":
+            if payload is None:
+                payload = []
+            else:
+                yield "".join(payload)
+                payload = None
+            continue
+        if payload is not None:
+            payload.append(char)
 
 
 def contains_launchctl_submit_command(command: str) -> bool:
@@ -989,12 +1413,10 @@ def _targets_gateway_pid(
     payloads go to *rescan* (the walk passes its own ``recurse``, so they open ``sh -c`` payloads and
     scripts too). Command substitutions are matched on raw text, quotes included, so they are re-scanned
     by this check alone: the full walk would fail closed on an inert ``'$(bash /dev/null)'``."""
-    from approval.detection.shell_heredoc import strip_inert_heredoc_bodies
-
     rescan = rescan or (lambda text: _targets_gateway_pid(text, gateway_pid, depth=depth + 1))
     # Only the top-level command can be a preview: a nested payload / script / substitution never is.
     whatif_preview = depth == 0 and _is_stop_process_whatif_preview(command)
-    command = strip_inert_heredoc_bodies(command)
+    command = _mask_lifecycle_heredocs(command)
     if depth < _MAX_REFERENCED_SCRIPT_DEPTH:
         for match in _PID_SCAN_SUBSTITUTION_RE.finditer(command):
             body = match.group(1) if match.group(1) is not None else match.group(2)
@@ -1557,6 +1979,29 @@ def _scan_written_bodies(
     return len(bodies) > 1 and recurse("".join(bodies), cwd, executed)
 
 
+def _iter_programmatic_launches(body: str) -> Iterator[str]:
+    """Recover the maintained literal command-string and sequence-argv forms from source."""
+    for match in re.finditer(
+        r"(?:os\.system|subprocess\.(?:run|call|Popen))\(\s*(.*?)\)",
+        body,
+        flags=re.DOTALL,
+    ):
+        expression = match.group(1).lstrip()
+        if expression.startswith(("[", "(")):
+            arguments = re.findall(r"['\"]([^'\"]+)['\"]", expression)
+            nested_command = shlex.join(arguments) if arguments else ""
+        else:
+            command_string = re.match(
+                r"(?P<quote>['\"])(?P<command>(?:\\.|(?!(?P=quote)).)*)"
+                r"(?P=quote)\s*(?:,|$)",
+                expression,
+                flags=re.DOTALL,
+            )
+            nested_command = command_string.group("command") if command_string else ""
+        if nested_command:
+            yield nested_command
+
+
 def _contains_unsafe_gateway_action(
     command: str, *, cwd: Optional[str], depth: int, visited: dict[Path, int], budget: _LifecycleScanBudget,
     read_remote_script: Optional[_ReadRemoteScriptFn] = None, executed: bool = True,
@@ -1599,20 +2044,28 @@ def _contains_unsafe_gateway_action(
     if depth >= _MAX_REFERENCED_SCRIPT_DEPTH:
         return executed
 
-    # The walks below keep the lenient masked view — NOT the stricter one `_direct_lifecycle_scan`
-    # now uses (#127698): the mask boundary is what separates "executed" from "mentioned" path
-    # candidates below. A path or `sh -c` payload inside a provably-inert heredoc body is never
-    # shell-executed, and an oversized data file mentioned there otherwise fails closed as a
-    # "script" (#110422). Code-bearing bodies do not need walk visibility: an inline payload in
-    # them is already caught by the direct scan, and a path they merely mention must stay a
-    # mention (#113944).
-    from approval.detection.shell_heredoc import strip_inert_heredoc_bodies
-
-    walk_command = strip_inert_heredoc_bodies(command)
+    # Keep upstream's executed and mentioned views. Receiver classification can veto a mask,
+    # but only the shared parser can authorize one. The custom body walk below is additive:
+    # disagreement between parsers must never suppress a scan of the original text.
+    walk_command = _mask_lifecycle_heredocs(command)
 
     for payload in _iter_shell_command_payloads(walk_command):
         if recurse(payload, cwd, executed):
             return True
+    mentioned_payloads: list[str] = []
+    if "<<" in command:
+        _, heredocs = _split_outer_shell_and_heredocs(command)
+        for receiver_kind, body, quoted in heredocs:
+            if not quoted:
+                payloads = _iter_backtick_payloads(body)
+            elif receiver_kind == "non_shell":
+                payloads = _iter_programmatic_launches(body)
+                mentioned_payloads.extend(_iter_shell_command_payloads(body))
+            else:
+                continue
+            for payload in payloads:
+                if recurse(payload, cwd, executed):
+                    return True
 
     # Paths named only inside a masked body are still READ: an interpreter body that hands
     # `/x/restart.sh` to os.system() executes it. Only the fail-closed verdicts (cloud placeholder,
@@ -1621,6 +2074,12 @@ def _contains_unsafe_gateway_action(
     for script_path, candidate_executed, by_shell, soft in _walk_candidates(
         command, walk_command, cwd, executed and not soft_refs, soft_refs,
     ):
+        # Run explicit launches and stronger references first. The upstream visit and
+        # written-body levels ensure a mention cannot consume a later run's check.
+        if not candidate_executed and not soft and mentioned_payloads:
+            if any(recurse(payload, cwd, False) for payload in mentioned_payloads):
+                return True
+            mentioned_payloads.clear()
         resolved = _resolve_lenient(script_path)
         # A soft reference runs written bodies when any version looks like a script (see above): an
         # overwrite can turn a python-shebang file into shell text before the code runs it.
@@ -1671,7 +2130,7 @@ def _contains_unsafe_gateway_action(
         if recurse(script_text, _resolve_script_directory(str(resolved)) or cwd, run,
                    rescan=rescan, soft_refs=(candidate_executed or soft) and not as_shell):
             return True
-    return False
+    return any(recurse(payload, cwd, False) for payload in mentioned_payloads)
 
 
 def scan_gateway_lifecycle(

@@ -50,14 +50,17 @@ def _context_rejection(request_tokens: int, window: int = 65_536, error="HTTP 50
 
     st = _recovery()
     st.compression_attempts = 0
+    st.messages = [{"role": "user", "content": "canonical request before compression"}]
     st.agent.max_tokens = None
     st.agent.context_compressor = SimpleNamespace(context_length=window)
     st.agent.provider, st.agent.base_url, st.agent.tools = provider, base_url, None
     st.agent._buffer_vprint = st.agent._buffer_diagnostic_status = lambda *a, **k: None
     compressed = []
     st.agent._compress_context = lambda msgs, *a, **k: (compressed.append(1) or [{"role": "user", "content": "x"}], None)
-    with patch("agent.model_metadata.estimate_request_tokens_rough", return_value=request_tokens), \
-         patch("agent.model_metadata.estimate_messages_tokens_rough", side_effect=[request_tokens, 10]), \
+    def estimate(_agent, messages, _system_prompt):
+        return 10 if messages[0]["content"] == "x" else request_tokens
+
+    with patch("agent.turn_context._preflight_request_tokens", side_effect=estimate), \
          patch("agent.turn_interrupt_exit.interruptible_backoff_sleep", lambda *a, **k: None):
         verdict = _recover_context_length(st, TurnRetryState(), error)
     return verdict, compressed
@@ -135,11 +138,12 @@ def test_empty_response_exhaustion_has_one_text_everywhere():
     assert EMPTY_RESPONSE_EXPLANATION.format(model="llama3") in text
 
 
-def test_persistence_failure_default_copy_is_actionable_and_profile_aware(monkeypatch):
-    monkeypatch.setenv("HERMES_HOME", "/srv/hermes-profile")
+def test_persistence_failure_default_copy_is_actionable_and_profile_aware(monkeypatch, tmp_path):
+    profile = tmp_path / "hermes-profile"
+    monkeypatch.setenv("HERMES_HOME", str(profile))
     text = TurnExplainersMixin._format_turn_completion_explanation("session_persistence_failed", "replaced")
     assert "hermes gateway stop" in text and "hermes doctor" in text
-    assert "~/.hermes" not in text and "/srv/hermes-profile" in text
+    assert "~/.hermes" not in text and str(profile) in text
     assert "manifest" not in text  # the runbook stays in logger.error at hermes_state
 
 
@@ -155,7 +159,7 @@ def test_advisory_exit_reasons_stamp_a_code_but_never_flip_failed(exit_reason):
 
 
 @pytest.mark.parametrize("exit_reason, code", [
-    ("context_compression_timeout", "context_overflow"),
+    ("context_compression_timeout", "context_compression_timeout"),
     ("ollama_runtime_context_too_small", "context_overflow"),
     ("redirect_restart_limit_exceeded", "loop_error"),
     ("rebuilt_restart_limit_exceeded", "loop_error"),
@@ -163,6 +167,8 @@ def test_advisory_exit_reasons_stamp_a_code_but_never_flip_failed(exit_reason):
 def test_previously_bare_exit_reasons_now_carry_a_code(exit_reason, code):
     verdict = exit_reason_failure(exit_reason)
     assert verdict is not None and verdict.reason == code
+    if exit_reason == "context_compression_timeout":
+        assert verdict.retryable is True and verdict.fails_turn is True
     assert build_error_surface_from_result(
         {"failed": True, "error": "x", "failure_reason": verdict.reason, "failure_retryable": verdict.retryable}
     )["code"] == code

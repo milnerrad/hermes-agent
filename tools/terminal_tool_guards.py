@@ -514,7 +514,8 @@ def trailing_amp_background_command(command: str) -> str | None:
     if "&" in _NON_BACKGROUND_AMP_RE.sub("", body):
         return None
     stripped = _strip_trailing_amp(command)
-    if not stripped.strip():
+    # Rewriting must not turn a shell expression into a literal-only lifecycle exception.
+    if not stripped.strip() or _DIRECT_GATEWAY_SYSTEMCTL_START.fullmatch(stripped):
         return None
     # Approval runs on what executes (the stripped command). Some patterns key on the `&` itself
     # (`hermes gateway run &` = gateway outside its service manager), and approvals are stored per
@@ -558,6 +559,14 @@ def _read_script_for_guard(env: Any, guard_cwd: str, script_path: str, max_bytes
     return None
 
 
+# Accept only the ordinary local start of one gateway unit. Keep all other options,
+# shell syntax, scripts and nonlocal backends in the existing lifecycle scanner.
+_DIRECT_GATEWAY_SYSTEMCTL_START = re.compile(
+    r"[ \t]*(?:/usr/bin/)?systemctl[ \t]+(?:(?:--user|--system)[ \t]+)?"
+    r"start[ \t]+hermes-gateway(?:-[a-z0-9][a-z0-9_-]{0,63})?\.service[ \t]*"
+)
+
+
 def gateway_lifecycle_block(
     *,
     command: str,
@@ -588,6 +597,11 @@ def gateway_lifecycle_block(
     # scan below would read the scripts it names on this host.
     if hosted_scope() is not None or not _is_supervised_gateway_process():
         return None
+    if env_type == "local" and _DIRECT_GATEWAY_SYSTEMCTL_START.fullmatch(command):
+        # This is a lifecycle classification only; normal terminal checks still run.
+        from approval.context import _is_cron_approval_context
+        if not _is_cron_approval_context():
+            return None
     from cron.lifecycle_guard import (
         _MAX_REFERENCED_SCRIPT_BYTES,
         HOST_INTERPRETER_KILL_REJECTION,

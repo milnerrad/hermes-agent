@@ -532,6 +532,9 @@ def handle_function_call(
     """
     received_args = copy.deepcopy(function_args)
     function_args = coerce_tool_args(function_name, function_args)
+    from agent.tool_argument_integrity import incomplete_tool_arguments_error_result
+    if incomplete := incomplete_tool_arguments_error_result(function_args):
+        return incomplete
     # The caller cleared the args it passed; a coercion rewrite here must be judged again.
     tool_policy_checked = tool_policy_checked and function_args == received_args
     if not isinstance(function_args, dict):

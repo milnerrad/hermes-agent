@@ -1593,16 +1593,19 @@ def test_run_conversation_codex_replay_payload_keeps_call_id(monkeypatch):
     assert function_output["call_id"] == "call_1"
 
 
-def test_run_conversation_compresses_mid_turn_before_output_budget_exhaustion(monkeypatch):
+@pytest.mark.parametrize("native", [False, "auto"], ids=["local", "native-first"])
+def test_run_conversation_compresses_mid_turn_before_output_budget_exhaustion(monkeypatch, native):
     """Long tool-heavy turns should compact before the next API request.
 
     Initial preflight compression only sees the user's first message. A single
     turn can then grow by many tool results and leave almost no output budget
     (the live 271k/272k GPT-5.5 failure). The agent should re-check request
     pressure before every API call and compact before asking the model to
-    produce the final answer.
+    produce the final answer. On an eligible route the request itself owns
+    compaction. Explicit opt-out must still take the local path.
     """
     agent = _build_agent(monkeypatch)
+    agent.codex_responses_native_compaction = native
     agent.context_compressor.context_length = 20_000
     agent.context_compressor.threshold_tokens = 20_000
 
@@ -1649,9 +1652,16 @@ def test_run_conversation_compresses_mid_turn_before_output_budget_exhaustion(mo
 
     assert result["completed"] is True
     assert result["final_response"] == "Summary after compaction."
-    assert len(compress_calls) == 1
-    assert compress_calls[0] >= 15_000
     assert len(requests) == 2
+    if native == "auto":
+        assert not compress_calls
+        for request in requests:
+            assert request["context_management"] == [{"type": "compaction", "compact_threshold": 11_808}]
+        assert any(item.get("type") == "function_call_output" for item in requests[1]["input"])
+    else:
+        assert all("context_management" not in request for request in requests)
+        assert len(compress_calls) == 1
+        assert compress_calls[0] >= 15_000
 
 
 def test_mid_turn_compaction_does_not_double_persist_in_place_rows(monkeypatch, tmp_path):
@@ -1669,6 +1679,8 @@ def test_mid_turn_compaction_does_not_double_persist_in_place_rows(monkeypatch, 
     """
     monkeypatch.setenv("HERMES_HOME", str(tmp_path))
     agent = _build_agent(monkeypatch)
+    # This is a local archive-and-compact test, not a native checkpoint.
+    agent.codex_responses_native_compaction = False
     # _build_agent stubs _persist_session; restore the real one so the flush
     # cursor / double-write behaviour is exercised end to end.
     agent._persist_session = run_agent.AIAgent._persist_session.__get__(agent)

@@ -40,8 +40,8 @@ def _overflow_verdict(reason: str, err: str, history_len: int) -> bool:
         return False
     if any(p in err for p in _CONTEXT_OVERFLOW_ERROR_PHRASES):
         return True
-    # Legacy guess for a result no classifier stamped: a bare 400 counts only on a long session.
-    return not reason and "400" in err and history_len > 50
+    # A long archive and HTTP 400 alone never prove context pressure.
+    return False
 
 
 def is_context_overflow_failure_result(agent_result: dict, history_len: int) -> bool:
@@ -51,9 +51,11 @@ def is_context_overflow_failure_result(agent_result: dict, history_len: int) -> 
     "invalid authentication token"."""
     if not agent_result.get("failed"):
         return False
+    reason = str(agent_result.get("failure_reason") or "").strip()
+    if reason:
+        return reason in CONTEXT_PRESSURE_REASON_VALUES
     if agent_result.get("compression_exhausted"):
         return True
-    reason = str(agent_result.get("failure_reason") or "").strip()
     return _overflow_verdict(reason, str(agent_result.get("error") or "").lower(), history_len)
 
 
@@ -67,7 +69,7 @@ def _escaped_error_reason(error: Exception, history: list, last_prompt_tokens: A
         approx_tokens = known or estimate_messages_tokens_rough(history)
         return classify_api_error(error, approx_tokens=approx_tokens, num_messages=len(history)).reason.value
     except Exception:
-        logger.warning("Could not classify the escaped agent error; using the bare-400 guess", exc_info=True)
+        logger.warning("Could not classify the escaped agent error; checking explicit input-size evidence", exc_info=True)
         return ""
 
 
@@ -86,7 +88,7 @@ def is_context_overflow_exception(error: Exception, history: list, last_prompt_t
             return False
         reason = _escaped_error_reason(error, history, last_prompt_tokens)
     except Exception:
-        logger.warning("Could not classify the escaped agent error; using the bare-400 guess", exc_info=True)
+        logger.warning("Could not classify the escaped agent error; checking explicit input-size evidence", exc_info=True)
         reason = ""
     return _overflow_verdict(reason, text.lower(), len(history))
 

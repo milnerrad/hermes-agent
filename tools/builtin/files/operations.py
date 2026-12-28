@@ -37,7 +37,6 @@ from tools.builtin.files.models import (
 from tools.builtin.files.lint import LINTERS_INPROC, Linter, _FAIL_CLOSED_INPROC_EXTS
 from tools.builtin.files.search import Searcher, _bundled_rg
 from tools.builtin.files.v4a import OperationType, apply_v4a_operations, parse_v4a_patch
-from tools.builtin.files import native as _native_io
 
 logger = logging.getLogger(__name__)
 
@@ -791,7 +790,7 @@ class ShellFileOperations(FileOperations):
     def _escape_native_tool_arg(self, arg: str) -> str:
         return self.shell.quote_native(arg)
 
-    def _atomic_write(self, path: str, content: str) -> ExecuteResult:
+    def _atomic_write(self, path: str, content: str, *, expected_link: Optional[str] = None) -> ExecuteResult:
         """Write ``content`` atomically: stdin → temp file in the SAME directory →
         ``mv -f`` (same-FS rename; cross-device ``mv`` is copy+unlink, NOT atomic).
         ``mkdir -p`` folded in. Exit 0 = swap happened; non-zero = original intact.
@@ -803,22 +802,24 @@ class ShellFileOperations(FileOperations):
         gives umask-default perms instead of mktemp's 0600 — not ``$(umask)``
         arithmetic (zsh parses leading-zero constants as decimal), quoted so zsh
         doesn't =word-expand. ``trap ... EXIT`` removes the temp on every failure.
-        The local POSIX backend does the same in-process (``tools.builtin.files.native``).
+        Keep probe, atomic replacement and verification on this same shell transport,
+        even when local reads are enabled.
         """
-        if self._native_read_enabled():
-            error = _native_io.atomic_write(self._native_path(path), content.encode("utf-8", "surrogateescape"))
-            return ExecuteResult(stdout=error or "", exit_code=1 if error else 0)
         q_path = self._escape_shell_arg(path)
         q_parent = self._escape_shell_arg(os.path.dirname(path) or ".")
         tmpl = self._escape_shell_arg(".hermes-tmp.XXXXXX")
+        # Only allow missing ancestors for a vetted local destination. Other
+        # backends must resolve the link themselves or fail without touching it.
+        missing = ' || { [ "$1" = initial ] && realpath -m "$p" 2>/dev/null; }' if expected_link else ""
+        check_link = ""
+        if expected_link is not None:
+            check_link = f'[ "$link" = {self._escape_shell_arg(expected_link)} ] || changed; '
         script = (
             "set -e; "
-            # One shell script, fully quoted. Notes: - `mkdir -p "$d"` is folded in here so the parent
-            # directory is created in the same subprocess that writes the temp file — saves one entire
-            # subprocess spawn vs. a separate mkdir call. - `mktemp` lands the temp in the target's own dir
-            # (-p) so `mv` is same-FS atomic; we fall back to a PID-stamped name if the backend lacks mktemp
-            # (rare; busybox/macOS/Linux all ship it). - `chmod --reference` is GNU-only, so we read the
-            # octal mode with `stat` (GNU `-c%a` or BSD `-f%Lp`) and `chmod` it explicitly; silent
+            # Require exclusive, private creation in the destination directory.
+            # Try both mktemp syntaxes, never truncate a predictable PID path.
+            # chmod --reference is GNU-only, so we read the octal mode with
+            # stat (GNU -c%a or BSD -f%Lp) and chmod it explicitly; silent
             # best-effort — a perms-copy failure must not abort the write (the file then lands at mktemp's
             # 0600, same as pre-fix). - brand-new targets get `chmod "=rw"` — the POSIX who-less symbolic
             # form, which sets rw minus the process umask (e.g. 0644 under umask 022) instead of mktemp's
@@ -828,25 +829,36 @@ class ShellFileOperations(FileOperations):
             # (pre-fix behavior) if an exotic chmod rejects it. - `trap ... EXIT` guarantees the temp is
             # removed on every error path (cat failure, mv failure, signal) but NOT after a successful mv
             # (the temp no longer exists by then). - we `cat >` the temp, then `mv -f` it over the target.
-            f"d={q_parent}; t={q_path}; "
-            'if [ -L "$t" ]; then '
-            'rt="$(readlink -f "$t" 2>/dev/null || realpath "$t" 2>/dev/null || true)"; '
-            '[ -n "$rt" ] && { t="$rt"; d="$(dirname "$t")"; }; '
-            "fi; "
+            f"d={q_parent}; p={q_path}; t=$p; link=''; "
+            'changed() { echo "atomic write: unresolved or changed symlink" >&2; exit 1; }; '
+            # A marker keeps command substitution from stripping trailing newlines
+            # in the referent. Strip only the resolver's newline and the marker.
+            'resolve_link() { '
+            'rt="$( (readlink -f "$p" 2>/dev/null || realpath "$p" 2>/dev/null'
+            f'{missing}) && printf .)" || changed; '
+            'rt=${rt%??}; [ -n "$rt" ] && [ ! -L "$rt" ] || changed; }; '
+            'if [ -L "$p" ]; then resolve_link initial; link=$rt; t=$rt; d=${t%/*}; d=${d:-/}; fi; '
+            f'{check_link}'
             'mkdir -p "$d"; '
             'tmp="$(mktemp -p "$d" ' + tmpl + ' 2>/dev/null '
-            '|| mktemp "$d/.hermes-tmp.$$.XXXXXX" 2>/dev/null '
-            '|| { tmp="$d/.hermes-tmp.$$"; : > "$tmp" && echo "$tmp"; })"; '
-            '[ -n "$tmp" ] || { echo "atomic write: could not create temp file" >&2; exit 1; }; '
-            "trap 'rm -f \\\"$tmp\\\"' EXIT; "
-            'if [ -e "$t" ]; then '
+            '|| mktemp "$d/.hermes-tmp.XXXXXX" 2>/dev/null)" && [ -n "$tmp" ] '
+            '|| { echo "atomic write: could not create temp file" >&2; exit 1; }; '
+            "trap 'rm -f \"$tmp\"' EXIT; "
+            # Open while the mktemp file is private and writable. Like native fchmod,
+            # a read-only final mode must not prevent writing via the open descriptor.
+            '{ if [ -e "$t" ]; then '
             'm="$(stat -c%a "$t" 2>/dev/null || stat -f%Lp "$t" 2>/dev/null || true)"; '
             '[ -n "$m" ] && chmod "$m" "$tmp" 2>/dev/null || true; '
             "fi; "
-            'cat > "$tmp"; '
-            # new file: umask-default perms instead of mktemp's 0600 (#70856). Runs AFTER cat so a
-            # write-masking umask can't EACCES the stream; quoted "=rw" so zsh doesn't =word-expand it.
+            'cat; } > "$tmp"; '
+            # New file: umask-default perms after cat (#70856); quote for zsh.
             'if [ ! -e "$t" ]; then chmod "=rw" "$tmp" 2>/dev/null || true; fi; '
+            # Plain mv treats directories as containers and silently deposits the
+            # temporary file inside. Refuse them even through a resolved symlink.
+            'if [ -n "$link" ]; then '
+            '[ -L "$p" ] || changed; resolve_link final; [ "$rt" = "$link" ] || changed; fi; '
+            '[ ! -L "$t" ] || changed; '
+            'if [ -d "$t" ]; then echo "atomic write: target is a directory" >&2; exit 1; fi; '
             'mv -f "$tmp" "$t"; '
             "trap - EXIT")
         return self._exec(script, stdin_data=content)
@@ -1666,16 +1678,6 @@ class ShellFileOperations(FileOperations):
         else:
             body_mode = None
 
-        native = _native_io.probe(self._native_path(path), body_mode == "cat") if self._native_read_enabled() else None
-        if native is not None:
-            has_bom, raw = native
-            # Decoded as the shell transport decodes (errors="replace"): same pre_content either way.
-            body = raw.decode("utf-8", "replace") if raw else ""
-            if body_mode == "cat" and body:
-                pre_content = body
-            sample = pre_content or (body if body_mode == "sample" else "")
-            return has_bom, pre_content, _detect_line_ending(sample) if sample else None
-
         sentinel = _new_sentinel(_WRITE_SENTINEL_PREFIX)
         probe = self._exec(self._write_probe_cmd(path, sentinel, body_mode))
         output = probe.stdout or ""
@@ -1739,11 +1741,12 @@ class ShellFileOperations(FileOperations):
         The explicit flag saves the model a confirming re-read; a mismatch is a hard
         error. ``verified`` is None when the hash could not be taken."""
         try:
-            disk_sha = _native_io.sha256_of(self._native_path(path)) if self._native_read_enabled() else None
-            hash_result = None if disk_sha else self._exec(f"sha256sum {self._escape_shell_arg(path)} 2>/dev/null")
-            if hash_result is not None and hash_result.exit_code == 0 and hash_result.stdout.strip():
+            # GNU sha256sum prefixes the digest with a backslash when escaping
+            # some filenames. Hash the actual file via stdin so no name is printed.
+            arg = self._escape_shell_arg(path)
+            hash_result = self._exec(f"[ -f {arg} ] && sha256sum < {arg} 2>/dev/null")
+            if hash_result.exit_code == 0 and hash_result.stdout.strip():
                 disk_sha = hash_result.stdout.strip().split()[0]
-            if disk_sha:
                 if disk_sha != hashlib.sha256(content_bytes).hexdigest():
                     return False, WriteResult(error=(
                         f"Post-write verification failed for {path}: on-disk "
@@ -1764,7 +1767,7 @@ class ShellFileOperations(FileOperations):
         JSON NaN/Infinity refusal when the write introduces one → CRLF/BOM
         preservation → atomic write (content rides stdin: no ARG_MAX limit) →
         sha256 verification → lint delta → LSP check when syntax is clean
-        (non-blocking; the pre-edit content is its baseline, see ``_maybe_lsp_diagnostics``). ``pre_content``: pre-edit content the
+        (non-blocking; the pre-edit content is its baseline, see ``Linter.lsp_diagnostics``). ``pre_content``: pre-edit content the
         caller already has (skips the read; the caller has already given its edit the
         file's line endings, so ``content`` is written as is); BOM detection always probes disk.
         """
@@ -1773,6 +1776,16 @@ class ShellFileOperations(FileOperations):
         denied = get_write_denied_error(path)
         if denied:
             return WriteResult(error=denied)
+        # Pin the checked local link before the probe, even with native reads
+        # disabled. Never infer a remote link's destination on the host.
+        expected_link = None
+        if not _IS_WINDOWS and self.shell.host_fs:
+            local = self._native_path(path)
+            expected_link = os.path.realpath(local) if os.path.islink(local) else ""
+            if expected_link:
+                denied = get_write_denied_error(expected_link)
+                if denied:
+                    return WriteResult(error=denied)
         refused = self._reject_unencodable(path, content)
         if refused is not None:
             return refused
@@ -1805,7 +1818,7 @@ class ShellFileOperations(FileOperations):
         # this content, so these are the bytes on disk; the early rejection above
         # guarantees this cannot raise.
         content_bytes = content.encode("utf-8", "surrogateescape")
-        write_result = self._atomic_write(path, content)
+        write_result = self._atomic_write(path, content, expected_link=expected_link)
         if write_result.exit_code != 0:
             return WriteResult(error=f"Failed to write file: {write_result.stdout}")
         content_verified, verify_error = self._verify_written_hash(path, content_bytes)

@@ -55,6 +55,13 @@ class GatewayGoalCommandsMixin:
                 return t("gateway.goal.gate_add_admin_only")
             return None
 
+        previous = None
+        words = (event.get_command_args() or "").split(None, 1)
+        if len(words) == 2 and words[0].lower() in ("add", "remove") and mgr.is_active() and mgr.state.revision:
+            route = _session_entry.session_key
+            previous = (route, mgr.session_id, mgr.state.revision)
+            stop_epoch = self._route_stop_epoch(route)
+
         def dispatch():
             return dispatch_goal_command(
                 mgr, event.get_command_args() or "", authorize_gate=authorize_gate,
@@ -64,12 +71,66 @@ class GatewayGoalCommandsMixin:
 
         # Drafting resolves profile-scoped credentials. Keep ContextVars across the
         # executor hop; manager I/O must also stay off the messaging event loop.
-        result = await self._run_in_executor_with_context(dispatch)
+        def guarded_edit():
+            # Both edits invalidate a queued revision. Removal calls _save
+            # directly, so check its conditional-write verdict as well.
+            with mgr.unless_replaced():
+                outcome = dispatch()
+            if mgr.superseded and not outcome.error:
+                from hermes_cli.goal_command import GoalCommandResult
+                return GoalCommandResult("Goal changed while saving. Try again.", error=True)
+            return outcome
+
+        result = await self._run_in_executor_with_context(guarded_edit if previous else dispatch)
+        if previous and not result.error:
+            try:
+                await self._replace_goal_criterion_wake(mgr, previous, stop_epoch)
+            except Exception:
+                logger.warning("goal edit: queued continuation replacement failed", exc_info=True)
         if result.clear_pending:
             self._clear_goal_continuations(event, result.clear_pending)
         if result.prompt:
             self._enqueue_goal_turn(event, result.prompt, label="command enqueue", kickoff=result.kickoff, state=mgr.state)
         return result.output
+
+    async def _replace_goal_criterion_wake(self, mgr, previous, stop_epoch):
+        """Carry an already queued decision through this one guarded criterion edit.
+
+        Bind replacement to the exact admission, not a second lookup by round:
+        a claim, Stop or newer decision winning the race must leave no new wake.
+        """
+        import json
+        from gateway.session_authorities import active_authority
+        from gateway.session_authority import admission_row
+        from gateway.session_automation import (
+            GOAL_WAKE, authority_persistence, goal_wake_current, goal_wake_pin,
+            queued_goal_wakes, route_wake_identity,
+        )
+        from gateway.session_envelope import restore_native
+        from session_rules.automation import goal_round_key
+
+        route, sid, revision = previous
+        authority = active_authority(self)
+        if authority is None or mgr.session_id != sid or mgr.state.revision == revision:
+            return
+        owner = authority.logical_owner(sid)
+        rows = await authority_persistence(authority).aio.admissions.list(session_id=owner)
+        round_key = goal_round_key(mgr.state)
+        for row in queued_goal_wakes(rows, route, round_key):
+            if 'native_text_v1' not in row.payload or goal_wake_pin(admission_row(row)) != previous:
+                continue
+            wake = restore_native(row.payload, self)
+            pin = (route, sid, mgr.state.revision)
+            if not await asyncio.to_thread(goal_wake_current, self, wake.source, pin):
+                return
+            wake.text = mgr.next_continuation_prompt(queued=wake.text)
+            wake.metadata['gateway_session_id'] = sid
+            wake._stop_epoch = stop_epoch
+            request = round_key + ':pin:' + json.dumps(pin[1:], separators=(',', ':'))
+            wake.message_id = route_wake_identity(self, wake.source, GOAL_WAKE, request)
+            await authority.admit_automation(self._delivery_adapter_for(wake.source), wake,
+                                             wake.message_id, replaces=row.admission_id)
+            return
 
     def _clear_goal_continuations(self, event: MessageEvent, verb: str) -> None:
         try:

@@ -225,6 +225,38 @@ def test_failed_registration_releases_the_slot_but_failed_pruning_keeps_the_disp
     assert ran == ["second"]
 
 
+@pytest.mark.parametrize("owed,session,parent,origin,status,expected", [
+    (True, "chat", "parent", "", "completed", True),
+    (1, "chat", "parent", "", "completed", False),
+    (False, "chat", "parent", "", "completed", False),
+    (True, "", "parent", "", "completed", False),
+    (True, "chat", None, "", "completed", False),
+    (True, "chat", "parent", "api", "completed", False),
+    (True, "chat", "parent", "", "error", False),
+])
+def test_only_explicit_gateway_batch_completions_carry_owed_update(owed, session, parent, origin, status, expected):
+    handle = ad.dispatch_async_delegation_batch(
+        goals=["task"], context=None, toolsets=None, role="leaf", model=None,
+        session_key=session, parent_session_id=parent, origin_session_id=origin, owed_update=owed,
+        runner=lambda: {"results": [{"status": status}], "owed_update": True},
+    )
+    event = _drain_for(handle["delegation_id"])
+    assert event["status"] == status
+    assert event.get("owed_update", False) is expected
+
+
+def test_compute_worker_cannot_add_gateway_obligation_to_ledger_event(monkeypatch):
+    monkeypatch.setattr("agent.runtime_session_store.is_worker_process", lambda: True)
+    record = ad._dispatch_record(
+        delegation_id="unit", goal="task", goals=["task"], context=None, toolsets=None, role="leaf", model=None,
+        session_key="chat", parent_session_id="parent", origin_ui_session_id="", origin_session_id="",
+        dispatched_at=time.time(), interrupt_fn=None, progress_fn=None, owed_update=True,
+    )
+    assert "owed_update" not in record
+    event, _, _ = ad.completion_event(record, {"results": [{"status": "completed"}]}, "completed")
+    assert "owed_update" not in event
+
+
 def test_lost_local_registration_reply_cannot_create_a_phantom_completion(monkeypatch):
     persist = ad._persist_dispatch
     ids = []

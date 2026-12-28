@@ -296,3 +296,42 @@ def test_reaper_survives_sweep_error(mock_pyright):
         assert not svc._idle_reaper_task.done()
     finally:
         svc.shutdown()
+
+
+@pytest.mark.parametrize("cleanup", ["reap", "release"])
+def test_idle_reaper_clears_timeout_circuit_state(mock_pyright, cleanup):
+    """Neither a timeout nor an outstanding recovery claim survives client removal."""
+    repo = mock_pyright
+    f = repo / "x.py"
+    f.write_text("print('hi')\n")
+    svc = LSPService(
+        enabled=True,
+        wait_mode="document",
+        wait_timeout=3.0,
+        install_strategy="manual",
+        idle_timeout=30.0,
+    )
+    try:
+        assert check_edit(svc, f).diagnostics
+        assert svc._clients
+        svc._degrade_diagnostics(str(f))
+        key = ("pyright", str(repo))
+        with svc._state_lock:
+            assert key in svc._diagnostics_degraded_until
+            svc._diagnostics_degraded_until[key] = 0.0
+            for client_key in svc._last_used:
+                svc._last_used[client_key] = 0.0
+        assert svc._begin_edit_diagnostics(str(f), svc.resolve_server(str(f)).server) == (key, 0.0)
+        assert svc._diagnostics_probe_inflight == {key}
+
+        if cleanup == "reap":
+            svc._loop.run(svc._reap_idle_once(), timeout=5.0)
+        else:
+            assert svc.release_workspace(str(repo)) == 1
+
+        assert svc._clients == {}
+        assert svc._diagnostics_degraded_until == {}
+        assert svc._diagnostics_probe_inflight == set()
+        assert not svc._edit_checks.inflight and not svc._edit_checks.tail
+    finally:
+        svc.shutdown()

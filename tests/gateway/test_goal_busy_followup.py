@@ -45,7 +45,9 @@ def _reply(text):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("change", ["clear_then_set", "replace", "same_text_again", "storage_reset",
-                                    "storage_reset_before_admission", "subgoal_added"])
+                                    "storage_reset_before_admission", "subgoal_added",
+                                    "subgoal_removed", "subgoals_cleared", "remove_then_stop",
+                                    "remove_then_replace"])
 async def test_durable_continuation_never_starts_for_a_goal_that_is_gone(tmp_path, monkeypatch, change):
     """Goal A's continuation is committed to the durable FIFO (a delegation result started the judged
     turn); before it runs, the real /goal handlers change the goal. Only a continuation of the goal
@@ -85,7 +87,11 @@ async def test_durable_continuation_never_starts_for_a_goal_that_is_gone(tmp_pat
         for text in {"clear_then_set": ["/goal clear", "/goal ship release B"],
                      "replace": ["/goal ship release B"],
                      "same_text_again": ["/goal clear", "/goal ship release A"],
-                     "subgoal_added": ["/goal add also tag the release"]}[change]:
+                     "subgoal_added": ["/goal add also tag the release"],
+                     "subgoal_removed": ["/goal remove 1"],
+                     "subgoals_cleared": ["/goal remove all"],
+                     "remove_then_stop": ["/goal remove 1", "/goal stop"],
+                     "remove_then_replace": ["/goal remove all", "/goal ship release B"]}[change]:
             await command(text)
 
     monkeypatch.setattr(runner, "_post_turn_goal_continuation", judge_then_change)
@@ -102,7 +108,11 @@ async def test_durable_continuation_never_starts_for_a_goal_that_is_gone(tmp_pat
         await adapter.handle_message(MessageEvent(text="seed the route", source=source, message_id="1"))
         await async_wait_until(lambda: len(calls) == 1 and not adapter._background_tasks, what="human turn delivered")
         sid = runner.session_store.peek_session_id(route)
-        goals.GoalManager(sid).set("ship release A")
+        manager = goals.GoalManager(sid)
+        manager.set("ship release A")
+        if change in ("subgoal_removed", "subgoals_cleared", "remove_then_stop", "remove_then_replace"):
+            manager.add_subgoal("obsolete criterion")
+            manager.add_subgoal("verify change log")
         live = authority.sessions[sid]
         armed.append(True)  # the next judgment is goal A's
         assert await runner._inject_watch_notification("[IMPORTANT: background result arrived]", {
@@ -111,8 +121,10 @@ async def test_durable_continuation_never_starts_for_a_goal_that_is_gone(tmp_pat
             "chat_type": "dm", "chat_id": "42", "user_id": "42", "output": "read-only result",
         }) is True
         await live.task
-        if change == "subgoal_added":
+        edited = change in ("subgoal_added", "subgoal_removed", "subgoals_cleared")
+        if edited:
             assert any(c.startswith(MARKER) for c in calls), calls
+            assert route not in adapter._pending_messages
         # A later message drains whatever is still parked for this chat.
         await adapter.handle_message(MessageEvent(text="next question", source=source, message_id="2"))
         await async_wait_until(lambda: "next question" in calls and not adapter._background_tasks
@@ -122,8 +134,10 @@ async def test_durable_continuation_never_starts_for_a_goal_that_is_gone(tmp_pat
         rows = authority.persistence.admissions.list(session_id=authority.logical_owner(sid), pending_only=False)
         assert all(row.status == "terminal" for row in rows), [(r.request_id[:40], r.status) for r in rows]
         continued = [c for c in calls if c.startswith(MARKER)]
-        if change == "subgoal_added":
+        if edited:
             assert len(continued) == 1 and "ship release A" in continued[0], calls
+            assert "obsolete criterion" not in continued[0]
+            assert ("verify change log" in continued[0]) == (change == "subgoal_removed")
         else:
             assert continued == [], f"a continuation of the goal that is gone reached the agent: {calls}"
     finally:

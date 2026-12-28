@@ -14,6 +14,7 @@ from dataclasses import dataclass
 from typing import Any, Dict, List, Optional
 
 from agent.context_compressor_summary import accepts_keyword_argument
+from agent.codex_responses_adapter import native_responses_owns_automatic_compaction
 from agent.context_engine import automatic_compaction_status_message
 from agent.conversation_compression import (
     PRE_API_COMPRESSION_STATUS_TEMPLATE, _reset_read_dedup_caches, compression_blocked_transiently,
@@ -86,7 +87,15 @@ def run_preflight_compression(
             max_compression_attempts,
         )
 
+    from agent.native_backup_timeout import is_native_backup_route
+
     agent._deferred_prepared_pass = None
+    # A real provider overflow is stronger evidence than proactive pressure;
+    # preserve its local recovery/fail-closed chain even on eligible native routes.
+    if not provider_overflow_preflight and native_responses_owns_automatic_compaction(agent):
+        return _done("fallthrough")
+
+    bypass_cooldown = provider_overflow_preflight and not is_native_backup_route(agent)
     _eligible = (
         agent.compression_enabled
         and len(v.messages) > 1
@@ -107,7 +116,7 @@ def run_preflight_compression(
         and not _compression_cooldown
         and (
             compressor.should_compress(request_pressure_tokens, ignore_cooldown=True)
-            if provider_overflow_preflight and accepts_keyword_argument(compressor.should_compress, "ignore_cooldown")
+            if bypass_cooldown and accepts_keyword_argument(compressor.should_compress, "ignore_cooldown")
             else compressor.should_compress(request_pressure_tokens)
         )
         and not defer_for_running_prepared(
@@ -167,7 +176,7 @@ def run_preflight_compression(
             v.messages, v.active_system_prompt = agent._compress_context(
                 v.messages, system_message, approx_tokens=request_pressure_tokens,
                 task_id=effective_task_id, trigger="pre_api",
-                **({"bypass_cooldown": True} if provider_overflow_preflight else {}),
+                **({"bypass_cooldown": True} if bypass_cooldown else {}),
             )
             if is_interrupt_requested(agent):
                 # Stop wins: a pass cut short by Stop proves nothing (even if a timeout raced
@@ -311,6 +320,10 @@ def compress_after_tool_results(
 
     agent._deferred_prepared_pass = None
     _compressor = agent.context_compressor
+    # Do not summarize or prune tool results before native gets a request. This
+    # also avoids auxiliary feasibility clamps changing the native threshold.
+    if native_responses_owns_automatic_compaction(agent):
+        return _verdict(False)
     # A new checkpoint must reach the provider before stale usage can trigger
     # local compression, overflow warnings, or destructive tool-result pruning.
     if bool(getattr(_compressor, "awaiting_real_usage_after_compression", False)):
@@ -437,6 +450,9 @@ def _proactive_tool_result_prune(
 
         if _prune_would_have_run(compressor, current_tokens):
             _record_checkpoint_gate_suppression(agent, "the proactive tool-result prune")
+        return messages
+    # Route-change and idle-cache offload also enter directly at this helper.
+    if native_responses_owns_automatic_compaction(agent):
         return messages
     prune = getattr(compressor, "prune_tool_results_only", None)
     if not callable(prune):

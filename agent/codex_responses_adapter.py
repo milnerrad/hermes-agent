@@ -897,7 +897,11 @@ def _chat_messages_to_responses_input(
     Hermes' local history is never truncated by native compaction, so the full conversation is still on the
     wire.
     """
+    from agent.tool_argument_integrity import neutralize_completed_incomplete_tool_calls
+
+    messages = neutralize_completed_incomplete_tool_calls(messages)
     items: list[dict[str, Any]] = []
+
     # Parallel to ``items``: source chat message per item. Pruning reads a summary
     # carrier's provenance from the source; the converted item may be a lossy shape.
     # Pruning needs this to read a canonical summary carrier's up-to-date, provenance-tagged content
@@ -1031,6 +1035,22 @@ def classify_responses_route(agent: Any) -> ResponsesRouteFlags:
         is_xai_responses=provider in {"xai", "xai-oauth"} or hostname in {"api.x.ai", "cli-chat-proxy.grok.com"},
         endpoint=responses_endpoint_quirks(base_url),
     )
+
+
+def native_responses_owns_automatic_compaction(agent: Any) -> bool:
+    """Whether the next Responses request, not Hermes, owns proactive compaction.
+
+    Use the wire gate on every decision: opt-out, route/model changes, provider
+    rejection and checkpoint-required mode must immediately restore local admission.
+    Manual compression and provider-proven overflow recovery do not use this veto.
+    """
+    if getattr(agent, "api_mode", None) != "codex_responses":
+        return False
+    from agent.native_compaction import native_compaction_context_management
+
+    return bool(native_compaction_context_management(
+        agent, **classify_responses_route(agent)._asdict()
+    ))
 
 
 class NativeReplayRoute(NamedTuple):
@@ -1754,6 +1774,11 @@ def _normalize_codex_response(
     trusted_final = (
         response_status == "completed" and issuer_kind not in _untrusted_completed_issuers()
     )
+    non_reasoning_incomplete = (
+        leaked_tool_call_text
+        or scan.saw_streaming_or_item_incomplete
+        or ((scan.has_incomplete_items or scan.saw_commentary_phase) and not scan.saw_final_answer_phase)
+    )
     if deadline_exceeded:
         # Terminal: a continuation (even with "24h" again) cannot renew the cutoff, and a tool result sent
         # after it 400s. Any calls in this response are not executed; partial text/reasoning is kept.
@@ -1765,13 +1790,16 @@ def _normalize_codex_response(
         finish_reason = "tool_calls"
     elif response_incomplete_content_filter:
         finish_reason = "content_filter"
-    elif (
-        leaked_tool_call_text
-        or scan.saw_streaming_or_item_incomplete
-        or ((scan.has_incomplete_items or scan.saw_commentary_phase) and not scan.saw_final_answer_phase)
-        or (reasoning_only and not trusted_final)
-    ):
+    elif non_reasoning_incomplete or (reasoning_only and not trusted_final):
         finish_reason = "incomplete"
     else:
         finish_reason = "stop"
+    # Preserve the exclusive cause at the scan boundary; blank content alone loses
+    # leaked-action / unfinished-child evidence, even when reasoning coexists.
+    assistant_message.codex_incomplete_reason = (
+        "completed_reasoning_only"
+        if finish_reason == "incomplete" and response_status == "completed"
+        and scan.saw_reasoning_item and not non_reasoning_incomplete
+        else None
+    )
     return assistant_message, finish_reason

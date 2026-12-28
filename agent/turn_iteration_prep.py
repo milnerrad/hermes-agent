@@ -332,6 +332,9 @@ def _deliver_pending_steer_at_tool_tail(agent: Any, messages: Any) -> bool:
     steer_text = agent._drain_pending_steer()
     if not steer_text:
         return False
+    from agent.image_steering import defer_unsupported_images
+    if defer_unsupported_images(agent, steer_text):
+        return False
     from agent.interrupt_control import notify_steer_drained
     from agent.voice_turn_route import spoken_steer_row
     messages.append(spoken_steer_row(agent, steer_text))
@@ -417,20 +420,21 @@ def begin_iteration(
         # A steer accepted while a tool result is still the tail lands there first; once the
         # correction rows follow, the tail is no longer a tool result and an insert would bury it.
         _deliver_pending_steer_at_tool_tail(agent, messages)
-        _apply_active_turn_redirect(agent, messages, _redirect_text)
-        if isinstance(original_user_message, str):
-            original_user_message = (
-                f"{original_user_message}\n\n" f"User correction during the turn: {_redirect_text}"
+        applied = _apply_active_turn_redirect(agent, messages, _redirect_text)
+        if applied is not False:
+            if isinstance(original_user_message, str):
+                original_user_message = (
+                    f"{original_user_message}\n\n" f"User correction during the turn: {_redirect_text}"
+                )
+            from agent.interrupt_control import (
+                detach_undispatched_steer_rows,
+                reattach_undispatched_steer_rows,
             )
-        from agent.interrupt_control import (
-            detach_undispatched_steer_rows,
-            reattach_undispatched_steer_rows,
-        )
-        _detached_steers = detach_undispatched_steer_rows(agent, messages)
-        try:
-            agent._persist_session(messages, conversation_history)
-        finally:
-            reattach_undispatched_steer_rows(messages, _detached_steers)
+            _detached_steers = detach_undispatched_steer_rows(agent, messages)
+            try:
+                agent._persist_session(messages, conversation_history)
+            finally:
+                reattach_undispatched_steer_rows(messages, _detached_steers)
 
     # Reset per-turn checkpoint dedup so each iteration can take one snapshot.
     agent._checkpoint_mgr.new_turn()

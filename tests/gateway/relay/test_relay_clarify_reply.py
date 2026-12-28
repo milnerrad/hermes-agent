@@ -46,10 +46,17 @@ def _asking_turn(runner, agent, answers, *, hold_until_interrupted):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize('redirect_capable', [False, True])
 async def test_a_message_instead_of_an_answer_cancels_the_question_and_takes_over_in_queue_mode(
-        tmp_path, monkeypatch):
+        tmp_path, monkeypatch, redirect_capable):
     from approval import clarify_gateway as clarify
     answers, agent = [], _Agent()
+    # Even an agent that accepts redirects must not consume a replacement
+    # when the relay opener has no post-turn adapter drain.
+    redirects = []
+    if redirect_capable:
+        monkeypatch.setattr(agent, '_supports_active_turn_redirect', True, raising=False)
+        monkeypatch.setattr(agent, 'redirect', lambda text: redirects.append(text) or True, raising=False)
     async with _gateway(tmp_path, 'relay-clarify-prose') as (runner, _authority, send, _outgoing, _adapter):
         # queue mode would leave the message behind a turn that carries on without its answer
         monkeypatch.setattr(runner, '_busy_input_mode', 'queue', raising=False)
@@ -63,6 +70,7 @@ async def test_a_message_instead_of_an_answer_cancels_the_question_and_takes_ove
                                what='the message ran')
         assert answers == [clarify.CANCELLED]
         assert agent.interrupts == ['can i set up multiple bots']
+        assert not redirects
 
 
 @pytest.mark.asyncio

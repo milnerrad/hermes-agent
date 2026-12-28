@@ -665,9 +665,19 @@ class GatewayInboundMixin(
         _handled, _result = await self._hm_busy_plugin_command(event, source, _evt_cmd)
         if _handled:  # a plugin command registered to run mid-turn (register_command busy_policy)
             return True, _result
-        # Telegram photo bursts arrive near-simultaneously: never interrupt, adapter batching absorbs them.
-        if event.message_type == MessageType.PHOTO:
-            logger.debug("PRIORITY photo follow-up for session %s — queueing without interrupt", _quick_key)
+
+        # Adapter albums are already coalesced. Resolve human image corrections through
+        # the SAME protection/capability gates as ordinary busy ingress before queueing.
+        from gateway.busy_images import non_audio_media
+        if event.message_type == MessageType.PHOTO or non_audio_media(event):
+            state = self._peek_session_state(_quick_key)
+            agent = state.turn.agent if state else None
+            if not self._draining:
+                outcome = await self._resolve_busy_steer_or_redirect(
+                    event, _quick_key, self._effective_busy_input_mode(source), agent,
+                )
+                if outcome.redirected or outcome.steered:
+                    return True, None
             self._hm_merge_pending_for_source(source, _quick_key, event)
             return True, None
         return False, None
@@ -1375,10 +1385,18 @@ class GatewayInboundMixin(
         """Handle an incoming message from any platform: auth → command check → running-agent
         interrupt → get/create session → build context → run agent → return response."""
         from gateway.run import _AGENT_PENDING_SENTINEL
+        pin = getattr(event, "_goal_continuation_pin", None)
         _admitted = await self._hm_admit_event(event)
         if _admitted is None:
             return None
         event, source, is_internal = _admitted
+        if isinstance(pin, tuple):
+            # A pre-dispatch hook may copy the event; keep the private pin on the copy.
+            event._goal_continuation_pin = pin
+            from gateway.session_automation import goal_wake_current
+            if not await asyncio.to_thread(goal_wake_current, self, source, pin):
+                logger.info("Discarding stale or paused goal continuation")
+                return None
         if not is_internal:
             from hermes_cli.observability.shared_metrics_events import record_gateway_slash_command
             record_gateway_slash_command(event)
@@ -1473,8 +1491,12 @@ class GatewayInboundMixin(
                 )
                 return t("gateway.busy.another_turn_running")
             try:
+                from gateway.run_turn_persistence import OwedDelegationNotice
+                # Give automation the same silence as an unowed completion. The adapter
+                # still gets the notice, and loop bookkeeping still runs.
+                hook_result = "" if isinstance(_agent_result, OwedDelegationNotice) else _agent_result
                 await self._run_post_turn_hooks(
-                    agent_result=_agent_result, source=source, is_internal=is_internal, event=event, stop_epoch=stop_epoch,
+                    agent_result=hook_result, source=source, is_internal=is_internal, event=event, stop_epoch=stop_epoch,
                 )
             except Exception as _goal_exc:
                 logger.debug("post-turn hook failed: %s", _goal_exc)
@@ -1531,9 +1553,12 @@ class GatewayInboundMixin(
 
     def _prefix_inbound_sender_context(self, event: MessageEvent, source: SessionSource, message_text: str) -> str:
         """Attribute the sender in shared multi-user sessions and prepend history-backfill channel context."""
-        message_text = label_shared_sender(
-            source, message_text, group_sessions_per_user=getattr(self.config, "group_sessions_per_user", True),
-            thread_sessions_per_user=getattr(self.config, "thread_sessions_per_user", False))
+        # Automation keeps its control text, not the restored user's label. Human labels
+        # still go through the shared, delimiter-safe formatter used by steer and redirect.
+        if not getattr(event, "internal", False) and not isinstance(getattr(event, "_goal_continuation_pin", None), tuple):
+            message_text = label_shared_sender(
+                source, message_text, group_sessions_per_user=getattr(self.config, "group_sessions_per_user", True),
+                thread_sessions_per_user=getattr(self.config, "thread_sessions_per_user", False))
         # After the sender-prefix so the prefix applies only to the trigger message, not the backfill.
         if getattr(event, "channel_context", None):
             message_text = f"{event.channel_context}\n\n[New message]\n{message_text}"

@@ -31,6 +31,7 @@ from types import SimpleNamespace
 from typing import Any, Dict, Iterator, List, Optional, Tuple, Union
 
 if TYPE_CHECKING:  # string annotations only; never imported at runtime (cycle)
+    from agent.image_steering import ImageSteer
     from gateway.run import GatewayRunner
     from gateway.run_turn_runner import TurnRunner
 
@@ -212,6 +213,29 @@ class GatewayBusySessionMixin:
                 return overflow.pop(index)
         return None
 
+    def _image_steer_events(
+        self, steer: ImageSteer, source: SessionSource, session_key: Optional[str],
+    ) -> Iterator[MessageEvent]:
+        """Recover original media and literal text, never the envelope's rendering separators."""
+        from agent.image_steering import ImageSubmission
+        for part in steer.parts:
+            if isinstance(part, ImageSubmission):
+                yield part.fallback
+            elif isinstance(part, str) and part.strip():
+                if session_key:
+                    yield self._carry_over_event(session_key, source, part)
+                else:
+                    yield MessageEvent(text=part, source=source, allow_gateway_control=False)
+
+    def _queue_unconsumed_image_event(self, session_key: str, event: MessageEvent, adapter: Any) -> None:
+        """Return an image-bearing admission without promoting it over unrelated queued work."""
+        overflow = self._session_state(session_key).conversation.queued_events
+        if overflow or adapter is None or not isinstance(getattr(adapter, "_pending_messages", None), dict):
+            overflow.append(event)
+            event._gateway_accepted = True
+        else:
+            self._enqueue_fifo(session_key, event, adapter)
+
     def _defer_past_failed_settlement(
         self, result: Any, adapter: Any, source: SessionSource, session_key: str,
         pending_event: Optional[MessageEvent],
@@ -235,9 +259,18 @@ class GatewayBusySessionMixin:
         adapter's post-handler drain starts it on the fresh session (never promoted or prepared on the
         exhausted one). An accepted leftover /steer was already taken out of the agent's buffer, so it
         keeps its usual place ahead of that event, or waits alone in the slot, instead of running on
-        the exhausted session or vanishing.
+        the exhausted session or vanishing. Image bursts instead keep the original FIFO ahead of them.
         """
         leftover_steer = (result.get("pending_steer") or "").strip()
+        from agent.image_steering import ImageSteer
+        if isinstance(leftover_steer, ImageSteer):
+            # Restore the dequeued head BEFORE appending the burst. Restoring it last
+            # would overwrite the first submission staged in the empty adapter slot.
+            if pending_event is not None:
+                self._requeue_event_at_front(session_key, pending_event, adapter)
+            for event in self._image_steer_events(leftover_steer, source, session_key):
+                self._queue_unconsumed_image_event(session_key, event, adapter)
+            return True
         if pending_event is None and not leftover_steer:
             return False
         if pending_event is None and not self._adapter_drains_after_turn(session_key):
@@ -311,10 +344,14 @@ class GatewayBusySessionMixin:
         logger.info("Returned a /steer of session %s on its turn result", session_key)
 
     def _queue_steer_after_eviction(self, session_key: str, source: SessionSource, steer: Optional[str]) -> None:
-        """Queue a steer ``_take_steer_before_eviction`` took as the session's next turn, at the FIFO
-        head, once the failed turn is settled (rewound or reset)."""
+        """After rewind/reset, restore a text steer at the head or append an image burst in order."""
         if steer:
             adapter = self._delivery_adapter_for(source)  # ty: ignore[missing-attribute]  # GatewayRunner mixin
+            from agent.image_steering import ImageSteer
+            if isinstance(steer, ImageSteer):
+                for event in self._image_steer_events(steer, source, session_key):
+                    self._queue_unconsumed_image_event(session_key, event, adapter)
+                return
             self._requeue_event_at_front(session_key, self._carry_over_event(session_key, source, steer), adapter)
             logger.info("Queued a /steer left on the evicted agent of session %s as its next turn", session_key)
 
@@ -350,6 +387,14 @@ class GatewayBusySessionMixin:
         """Fold a leftover /steer (arrived after the last tool batch) into the post-turn drain:
         the next user turn when nothing else is pending, otherwise ahead of / behind it in the FIFO."""
         leftover_steer = (result.get("pending_steer") or "").strip() if result else None
+        from agent.image_steering import ImageSteer
+        if isinstance(leftover_steer, ImageSteer):
+            for event in self._image_steer_events(leftover_steer, source, session_key):
+                if pending_event is None and not pending:
+                    pending_event = event
+                elif session_key:
+                    self._queue_unconsumed_image_event(session_key, event, adapter)
+            return pending_event, pending
         if leftover_steer:
             if not pending and not pending_event:
                 pending = leftover_steer
@@ -540,7 +585,9 @@ class GatewayBusySessionMixin:
         if getattr(event_or_text, "_goal_round", None):
             return True
         text = getattr(event_or_text, "text", event_or_text) or ""
-        return str(text).startswith("[Continuing toward your standing goal]\nGoal:")
+        return (isinstance(getattr(event_or_text, "_goal_continuation_pin", None), tuple) or
+                str(text).startswith(("[Continuing toward your standing goal]\nGoal:",
+                                      "[Continuing toward your standing goal — a quality gate failed]\nGoal:")))
 
     def _clear_goal_pending_continuations(self, session_key: str, adapter: Any) -> int:
         """Remove queued synthetic /goal continuations for one session; real /queue items are kept."""
@@ -978,11 +1025,33 @@ class GatewayBusySessionMixin:
             )
         return False
 
+    @staticmethod
+    def _busy_steer_needs_fifo(opener: Optional[MessageEvent]) -> bool:
+        # The inbound task isn't the admission task. Consult the opener, not
+        # executing_admission here: a recovered/relay row has no adapter drain.
+        return (getattr(opener, "_admission_id", None) is not None
+                and getattr(opener, "_adapter_drains_after", False) is not True)
+
     async def _resolve_busy_steer_or_redirect(
         self, event: MessageEvent, session_key: str, effective_mode: str, running_agent: Any
     ) -> GatewayRunner._BusySteerOutcome:
         """Apply interrupt->queue demotions, then attempt steer (steer mode) or redirect (interrupt mode)."""
         from gateway.run import _AGENT_PENDING_SENTINEL
+        from gateway.busy_images import non_audio_media, resolve_busy_images
+        media = non_audio_media(event)
+        # Keep authored text in the same FIFO too; steering it past a queued
+        # photo would lose its position and message ID on failed settlement.
+        state = self._peek_session_state(session_key)
+        opener = state.turn.event if state else None
+        needs_fifo = self._busy_steer_needs_fifo(opener)
+        fifo_text = needs_fifo and event.message_type == MessageType.TEXT and not event.media_urls
+        # A cancelled question must release the turn blocking its replacement.
+        # Keep the replacement in the FIFO, never redirect it into that turn.
+        if (needs_fifo and media) or (fifo_text and not (
+                effective_mode == "interrupt" and self._clarify_takeover(event, session_key))):
+            return self._BusySteerOutcome("queue", False, False, False, False)
+        if media:
+            return await resolve_busy_images(self, event, session_key, effective_mode, running_agent)
         # Steer injects mid-run via running_agent.steer(), falling back to queue (nothing lost) when
         # the agent isn't running yet, lacks steer(), or the payload is empty. Interrupt is demoted
         # to queue while subagents run (interrupt() would abort them); /stop and /new still cancel all.
@@ -994,6 +1063,12 @@ class GatewayBusySessionMixin:
         compression = effective_mode == "interrupt" and await compression_active_for_decision(self, session_key)
         if compression is not False:
             effective_mode = self._demote_interrupt(session_key, "context compression active or unknown (#56391)")
+        if fifo_text and effective_mode == "interrupt":
+            # The compression probe can yield. Never interrupt a replacement owner.
+            current = self._peek_session_state(session_key)
+            if (current is None or current.turn.event is not opener or current.turn.agent is not running_agent
+                    or not self._clarify_takeover(event, session_key)):
+                effective_mode = "queue"
         steered = redirected = False
         agent_live = running_agent is not None and running_agent is not _AGENT_PENDING_SENTINEL
         plain_text = (
@@ -1018,7 +1093,7 @@ class GatewayBusySessionMixin:
             else:
                 effective_mode = "queue"
         elif (
-            effective_mode == "interrupt" and plain_text and agent_live
+            effective_mode == "interrupt" and plain_text and agent_live and not fifo_text
             and getattr(running_agent, "_supports_active_turn_redirect", False) is True
             and hasattr(running_agent, "redirect")
         ):
@@ -1048,7 +1123,37 @@ class GatewayBusySessionMixin:
             logger.warning("Gateway %s failed for session %s: %s", verb, session_key, exc)
             return False
 
-    def _redirect_active_turn(self, running_agent, text: str, session_key: str, event: MessageEvent) -> bool:
+    async def _redirect_busy_images(
+        self, running_agent, event: MessageEvent, session_key: str, mode: str = "interrupt",
+    ) -> bool:
+        from gateway.busy_images import prepare_image_steer
+        try:
+            state = self._peek_session_state(session_key)
+            if state is None:
+                return False
+            opener = state.turn.event
+            with self._profile_scope_for_source(event.source):
+                payload = await asyncio.to_thread(prepare_image_steer, self, running_agent, event)
+                # File decoding yields the event loop. Revalidate ownership/protection
+                # after it, never deliver to a finished/replaced or now-compressing run.
+                if payload is None or await compression_active_for_decision(self, session_key) is not False:
+                    return False
+                state = self._peek_session_state(session_key)
+                if (state is None or state.turn.agent is not running_agent
+                        or state.turn.event is not opener or self._busy_steer_needs_fifo(opener)
+                        or self._agent_has_active_subagents(running_agent)):
+                    return False
+                return self._redirect_active_turn(
+                    running_agent, payload, session_key, event,
+                    image_verb="steer_images" if mode == "steer" else "redirect_images",
+                )
+        except Exception:
+            logger.debug("Busy image preparation declined for %s; preserving queued media", session_key, exc_info=True)
+            return False
+
+    def _redirect_active_turn(
+        self, running_agent, text: str, session_key: str, event: MessageEvent, *, image_verb="redirect_images",
+    ) -> bool:
         """``redirect()`` the running turn onto *event* and re-anchor its delivery to that message.
 
         The turn's reply anchor and ledger identity were bound to the message that OPENED it, and
@@ -1056,7 +1161,10 @@ class GatewayBusySessionMixin:
         to *event*, so the reply must quote it (#115001). Both redirect entry points (busy
         interrupt mode and the priority path) go through here.
         """
-        if not self._try_agent_verb(running_agent, "redirect", text, session_key, event=event):
+        from agent.image_steering import ImageSteer
+        images = isinstance(text, ImageSteer)
+        if not self._try_agent_verb(running_agent, image_verb if images else "redirect", text,
+                                    session_key, event=None if images else event):
             return False
         turn = self._fold_into_running_turn(running_agent, session_key, event)
         if turn is None:

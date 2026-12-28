@@ -1,0 +1,28 @@
+{
+  "repository": "https://github.com/NousResearch/hermes-official-plugins",
+  "commit": "1138f25c8b7b5a8fb882b3161e248f29abbd1a46",
+  "source_path": "camofox/camofox_schemas.py",
+  "source_git_blob": "a70c810f4813f61b88a9a81ba77044831c807bf7",
+  "scope": "Schema-only core dynamic rewriting test, NOT admitted plugin install/backend/provenance acceptance",
+  "schema": {
+    "name": "browser_type",
+    "description": "Type text into an input field identified by its ref ID. Clears the field first, then types the new text. Requires browser_navigate and browser_snapshot to be called first.",
+    "parameters": {
+      "type": "object",
+      "properties": {
+        "ref": {
+          "type": "string",
+          "description": "The element reference from the snapshot (e.g., '@e3')"
+        },
+        "text": {
+          "type": "string",
+          "description": "The text to type into the field"
+        }
+      },
+      "required": [
+        "ref",
+        "text"
+      ]
+    }
+  }
+}

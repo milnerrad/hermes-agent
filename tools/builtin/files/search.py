@@ -68,6 +68,24 @@ def _macos_protected_search_exclusions(
     return exclusions
 
 
+def _rg_diagnostic_requires_pcre2(diagnostics: str) -> bool:
+    """Whether rg's actual parser error names a supported PCRE2-only construct."""
+    supported_errors = {
+        "error: look-around, including look-ahead and look-behind, is not supported",
+        "error: backreferences are not supported",
+    }
+    nonempty = [line.rstrip().lower() for line in diagnostics.splitlines() if line]
+    if not nonempty or nonempty[0] != "rg: regex parse error:":
+        return False
+    # The recommendation must be part of rg's complete parser diagnostic. An
+    # indented copy of an error line came from the user-controlled pattern and
+    # must not trigger the retry.
+    normalized = " ".join(line.strip() for line in nonempty[1:])
+    if "consider enabling pcre2 with the --pcre2 flag" not in normalized:
+        return False
+    return any(line in supported_errors for line in nonempty[1:])
+
+
 # --- Filename-walk admission: one walk per (backend, root) at a time --------------
 
 _FILENAME_SEARCH_ADMISSION = threading.Condition()
@@ -594,6 +612,16 @@ class Searcher:
     def __init__(self, shell: "Shell") -> None:
         self.shell = shell
         self._rg_modified_capability: dict[str, Optional[str]] = {}
+        self._rg_pcre2_capability: dict[str, bool] = {}
+
+    def _rg_supports_pcre2(self, executable: str = "rg") -> bool:
+        """Probe PCRE2 support once for each resolved ripgrep executable."""
+        if executable not in self._rg_pcre2_capability:
+            result = self._run_rg_bounded(
+                [self._quote_executable(executable), "--pcre2-version"], 10,
+                timeout=5, merge_stderr=True, shell_prefix="set -o pipefail; ")
+            self._rg_pcre2_capability[executable] = result.exit_code == 0
+        return self._rg_pcre2_capability[executable]
 
     def search(self, pattern: str, path: str = ".", target: str = "content",
                file_glob: Optional[str] = None, limit: int = 50, offset: int = 0,
@@ -669,6 +697,10 @@ class Searcher:
         cwd, usable = self.shell.session_cwd_usable()
         if usable:
             return cwd, None
+        # The PCRE2 capability check has no filesystem operands. Do not cache a
+        # missing session cwd as missing PCRE2. Relative searches still fail closed.
+        if args[1:] == ["--pcre2-version"] and (os.path.isabs(args[0]) or args[0] == "rg"):
+            return "/", None
         roots = args[len(args) - args[::-1].index("--"):] if "--" in args else []
         relative = [root for root in roots if not os.path.isabs(root)] if roots else ["."]
         return "/", (_missing_session_cwd_error(cwd, relative[0]) if relative else None)
@@ -1444,7 +1476,7 @@ class Searcher:
 
     def _run_search_pipeline(self, cmd_parts: list[str], output_mode: str, limit: int,
                              offset: int, context: int, warning: Optional[str] = None,
-                             line_cap: bool = False) -> SearchResult:
+                             line_cap: bool = False, rg_executable: Optional[str] = None) -> SearchResult:
         """Run ``cmd_parts | head -n <fetch_limit>`` under pipefail and parse. Extra
         rows report the true total (context mode also emits "--" separators, so
         grab 200 more). pipefail keeps the engine's exit 2 alive across ``| head``
@@ -1460,8 +1492,18 @@ class Searcher:
                 parts += ["|", "cut", "-c1-2000"]
             result = self.shell.run("set -o pipefail; " + " ".join(parts) + _mark_rows(row_mark), timeout=60)
         else:
-            result = self._run_rg_bounded(cmd_parts, fetch_limit, timeout=60, merge_stderr=True,
-                                          shell_prefix="set -o pipefail; ", row_mark=row_mark)
+            def run_rg() -> ExecuteResult:
+                return self._run_rg_bounded(cmd_parts, fetch_limit, timeout=60, merge_stderr=True,
+                                            shell_prefix="set -o pipefail; ", row_mark=row_mark)
+
+            result = run_rg()
+            if result.exit_code == 2 and rg_executable:
+                diagnostics, payload = _split_tool_diagnostics(result.stdout or "", row_mark=row_mark)
+                if (not payload.strip() and _rg_diagnostic_requires_pcre2(diagnostics)
+                        and self._rg_supports_pcre2(rg_executable)):
+                    # Keep the same engine for any subsequent long-line windows.
+                    cmd_parts.insert(1, "--pcre2")
+                    result = run_rg()
         return _parse_search_output(result, output_mode, limit, offset, context, warning=warning)
 
     def _search_with_rg(self, pattern: str, path: str, file_glob: Optional[str],
@@ -1498,12 +1540,13 @@ class Searcher:
             "Pattern contains \\n — multiline mode (-U) was enabled automatically "
             "so the regex can match across line boundaries."
         ) if multiline else None
-        result = self._run_search_pipeline(cmd_parts, output_mode, limit, offset, context, warning=ml_note)
+        result = self._run_search_pipeline(cmd_parts, output_mode, limit, offset, context, warning=ml_note,
+                                           rg_executable=rg_executable)
         if not multiline and context == 0:  # context rows don't match: windowing them rescans the file
-            self._window_long_matches(result, pattern, rg_executable)
+            self._window_long_matches(result, pattern, rg_executable, pcre2=cmd_parts[1] == "--pcre2")
         return result
 
-    def _window_long_matches(self, result: SearchResult, pattern: str, rg_executable: str) -> None:
+    def _window_long_matches(self, result: SearchResult, pattern: str, rg_executable: str, *, pcre2: bool = False) -> None:
         """A long matched line previewed its first 500 characters, which in a minified bundle or a
         JSON dump rarely include the match. One fenced shell call re-reads only a byte window per
         row: rg (``-n -o -b -E none``, the caller's pattern unchanged, columns capped) reports the first
@@ -1518,6 +1561,8 @@ class Searcher:
         half = (_PREVIEW_CHARS - 6) // 2
         span = 4 * half  # bytes on each side: room for `half` characters of 4-byte UTF-8
         rg, pat = self._quote_executable(rg_executable), self.shell.quote(pattern, translate_path=False)
+        if pcre2:
+            rg += " --pcre2"
         reads = []
         for m in long_rows:
             path, rg_path = self.shell.quote(m.path), self.shell.quote_native(m.path)  # rg is native

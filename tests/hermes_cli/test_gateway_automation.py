@@ -138,6 +138,28 @@ def test_idle_polls_cost_no_round_trip(cli):
     assert loop.complete_tick('done')['message'] == '✓ Loop finished — ran 1/1 times.'
 
 
+@pytest.mark.parametrize('replace_during_check', [False, True])
+def test_gateway_idle_goal_resume_checks_the_observed_barrier(cli, monkeypatch, replace_during_check):
+    import queue
+    from hermes_cli.goals import manager as goals
+    mgr = cli.cli._get_goal_manager()
+    mgr.set('Original catalogue')
+    mgr.wait_on_session('proc_fixture')
+    cli.cli._pending_input = queue.Queue()
+
+    def liveness(_sid):
+        if replace_during_check:
+            goals.GoalManager(mgr.session_id).set('Replacement catalogue')
+        return False
+
+    monkeypatch.setattr(goals, '_session_waiting', liveness)
+    monkeypatch.setattr('cli._cprint', lambda *args, **kwargs: None)
+    cli.cli._maybe_resume_parked_goal()
+    assert cli.cli._pending_input.empty() is replace_during_check
+    if not replace_during_check:
+        assert 'Original catalogue' in cli.cli._pending_input.get_nowait()
+
+
 def test_the_watchdog_fires_a_heartbeat_another_viewer_resumed(cli, monkeypatch):
     """The poller stands down for a CLI running its watchdog, so the watchdog must see a resume made elsewhere."""
     import queue

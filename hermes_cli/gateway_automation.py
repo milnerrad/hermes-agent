@@ -160,14 +160,17 @@ class GatewayGoalManager(_Remote):
         decision = self._rpc("abandon_blocker_verify", verify_at=verify_at)
         return decision if isinstance(decision, dict) else {"should_continue": False, "message": ""}
 
-    def is_waiting(self, *, resuming=False):
+    def is_waiting(self, *, resuming=False, expected_revision=None):
         """Barrier check (and lazy clear) where the barrier lives: the pid / process session is the
         gateway's. A state with no barrier answers locally, so the idle poll costs no round trip."""
         s = self._state
         if resuming:  # also refresh the mirrored round before a local queue entry runs
-            return self._rpc("is_waiting", resuming=True) is not False
+            return self._rpc("is_waiting", resuming=True, expected_revision=expected_revision) is not False
         if s is None or (s.waiting_on_pid is None and s.waiting_on_session is None and not s.waiting_until):
             return False
+        if expected_revision is not None:
+            # Only an affirmative release of the observed barrier may wake the viewer.
+            return self._rpc("is_waiting", expected_revision=expected_revision) is not False
         return bool(self._rpc("is_waiting"))
 
     def command(self, arg, last_user_message=None):

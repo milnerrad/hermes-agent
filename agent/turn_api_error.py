@@ -129,9 +129,11 @@ def handle_api_error(
 
     _compressor = getattr(agent, "context_compressor", None)
     _ctx_len = getattr(_compressor, "context_length", 200000) if _compressor else 200000
+    from agent.turn_context import _preflight_request_tokens
+    request_pressure = _preflight_request_tokens(agent, messages, active_system_prompt or "")
     classified = classify_api_error(
         api_error, provider=getattr(agent, "provider", "") or "",
-        model=getattr(agent, "model", "") or "", approx_tokens=approx_tokens,
+        model=getattr(agent, "model", "") or "", approx_tokens=request_pressure,
         context_length=_ctx_len, num_messages=len(api_messages) if api_messages else 0,
         base_url=str(getattr(agent, "base_url", "") or ""),
         api_key=getattr(agent, "api_key", None),
@@ -153,6 +155,27 @@ def handle_api_error(
         retry_count=retry_count, max_retries=max_retries, retryable=classified.retryable,
         reason=classified.reason.value,
     )
+
+    # An exact official Codex bare400 has an unknown cause, not overflow evidence.
+    # One request-only retry: the prior worker has unwound, so evict its cached
+    # transport. The existing request factory creates a new client with SDK
+    # max_retries=0; do not rebuild history or repeat any completed tool batch.
+    if classified.reason == FailoverReason.opaque_request_rejection and not agent._interrupt_requested:
+        if agent.api_mode == "codex_responses" and not _retry.opaque_codex_retry_attempted:
+            _retry.opaque_codex_retry_attempted = True
+            agent._close_cached_request_openai_client(reason="opaque_codex400_retry")
+            retry_count += 1
+            return _verdict("continue")
+        from agent.turn_failure_copy import stamp_failure
+        summary = (
+            "Codex rejected the request with an unexplained HTTP 400. "
+            "The bounded request retry did not resolve it; conversation history is preserved."
+        )
+        agent._persist_session(messages, conversation_history)
+        return _verdict("return", stamp_failure({
+            "final_response": summary, "error": summary, "messages": messages,
+            "api_calls": api_call_count, "completed": False, "failed": True, "partial": True,
+        }, FailoverReason.opaque_request_rejection.value, False))
 
     _recovered, recovered_with_pool = recover_after_classification(
         agent, api_error, classified, _retry, status_code=status_code, error_context=error_context,

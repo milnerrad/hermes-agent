@@ -24,6 +24,7 @@ from urllib.parse import urlparse
 import httpx
 
 from agent.errors import EmptyStreamError
+from agent.tool_argument_integrity import neutralize_completed_incomplete_tool_calls
 from agent.tool_history_as_text import tool_history_for_request
 
 logger = logging.getLogger(__name__)
@@ -1106,6 +1107,7 @@ def convert_messages_to_converse(
     user blocks. Converse needs strict user/assistant alternation with a user turn first and last:
     same-role neighbours merge, placeholder user turns pad the ends. ``model`` selects the reasoning
     replay policy for turns before the in-flight tool loop (None replays every carrier verbatim)."""
+    messages = neutralize_completed_incomplete_tool_calls(messages)
     policy = _converse_replay_policy(model)
     # Tool results are role "tool" here, so the last role "user" message opens the in-flight tool loop.
     loop_start = next((i for i in range(len(messages) - 1, -1, -1) if messages[i].get("role") == "user"), -1)
@@ -1113,6 +1115,7 @@ def convert_messages_to_converse(
     converse_msgs: list[dict] = []
 
     def append_turn(role: str, blocks: list[dict]) -> None:
+
         if converse_msgs and converse_msgs[-1]["role"] == role:
             converse_msgs[-1]["content"].extend(blocks)
         else:
@@ -1478,8 +1481,11 @@ def call_converse(
     from agent.prompt_caching import is_one_shot_request
     client = _get_bedrock_runtime_client(region, model)
     # Auxiliary-only entry point: a one-shot's cachePoint is a write no later call reads.
-    # Converse rejects toolUse/toolResult without toolConfig: a tools-free aux request sends that history as text.
-    messages = tool_history_for_request(messages, bool(tools) and _model_supports_tool_use(model))
+    if not tools or not _model_supports_tool_use(model):
+        # Converse requires toolConfig for tool blocks. Neutralize while call/result pairs
+        # are still intact, before textification would expose compressed argument markers.
+        messages = neutralize_completed_incomplete_tool_calls(messages)
+        messages = tool_history_for_request(messages, tools=None)
     kwargs = build_converse_kwargs(model, messages, tools, max_tokens, temperature, top_p, stop_sequences, guardrail_config,
                                    prompt_cache=not is_one_shot_request(messages, tools))
     try:

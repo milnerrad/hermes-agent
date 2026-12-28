@@ -32,13 +32,20 @@ class _Cli(CLILoopsMixin):
 def test_idle_hook_queues_the_continuation_when_a_timed_barrier_has_elapsed(hermes_home):
     mgr = goals.GoalManager(session_id="resume-idle")
     mgr.set("finish the thing")
-    mgr.wait_for_seconds(1, reason="cooldown")
     cli = _Cli(mgr)
-    with patch("cli._cprint"), patch("cli._DIM", ""), patch("cli._RST", ""):
+    # A cold cli import can outlast the whole wait. Advance only the goal
+    # manager's clock, keeping the persisted deadline and real idle hook intact.
+    with (
+        patch("cli._cprint"), patch("cli._DIM", ""), patch("cli._RST", ""),
+        patch.object(goals, "time", wraps=time) as clock,
+    ):
+        start = time.time()
+        clock.time.return_value = start
+        parked = mgr.wait_for_seconds(1, reason="cooldown")
+        assert parked.waiting_until == start + 1
         cli._maybe_resume_parked_goal()
         assert cli._pending_input.empty()            # still parked
-        mgr.state.waiting_until = time.time() - 1
-        mgr._save()
+        clock.time.return_value = start + 2
         with patch.object(goals, "count_active_delegations", return_value=1):
             cli._last_goal_barrier_check = 0.0
             cli._maybe_resume_parked_goal()
@@ -60,3 +67,20 @@ def test_idle_hook_is_a_no_op_for_an_unparked_or_inactive_goal(hermes_home):
     cli._last_goal_barrier_check = 0.0
     cli._maybe_resume_parked_goal()
     assert cli._pending_input.empty()
+
+
+def test_idle_hook_does_not_resume_replacement_goal(hermes_home, monkeypatch):
+    mgr = goals.GoalManager(session_id="resume-replaced")
+    mgr.set("Original catalogue")
+    mgr.wait_on_session("proc_fixture")
+    cli = _Cli(mgr)
+
+    def liveness(_sid):
+        goals.GoalManager(mgr.session_id).set("Replacement catalogue")
+        return False
+
+    monkeypatch.setattr(goals, "_session_waiting", liveness)
+    cli._maybe_resume_parked_goal()
+    assert cli._pending_input.empty()
+    persisted = goals.load_goal(mgr.session_id)
+    assert persisted is not None and persisted.goal == "Replacement catalogue"

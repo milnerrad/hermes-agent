@@ -1,7 +1,7 @@
 """The file tools' entry into LSP: :func:`check_edit` after a write, :func:`resolve_server` to decide
 whether a language server will check a path (else the shell linter runs), :func:`handles_extension`
 to decide whether pre-write content is worth capturing.  LSP never breaks a write: every failure here
-degrades to "no LSP for this write".
+leaves the write intact; an attempted check without a verdict discloses uncertainty.
 """
 from __future__ import annotations
 
@@ -70,7 +70,7 @@ def check_edit(path: str, *, pre_content: Optional[str] = None, post_content: Op
         return ""
     resolved = resolved or _resolve(svc, path)
     if not resolved.runnable:
-        return ""
+        return deferred.unavailable(path) if resolved.reason in {"broken", "error"} else ""
     try:
         abs_path = os.path.abspath(path)
         owner = deferred.current_owner()
@@ -79,7 +79,7 @@ def check_edit(path: str, *, pre_content: Optional[str] = None, post_content: Op
         older = deferred.take(owner, abs_path)
     except Exception:
         logger.debug("LSP edit check could not be prepared for %s", path, exc_info=True)
-        return ""
+        return deferred.unavailable(path)
     carry = (older,) if older is not None else ()
     try:
         future = svc.start_edit_check(path, pre_text=pre_content, post_text=post_content, owner=owner,
@@ -89,24 +89,30 @@ def check_edit(path: str, *, pre_content: Optional[str] = None, post_content: Op
         future = None
     if future is None:
         deferred.restore(owner, abs_path, carry)
-        return ""
+        return deferred.unavailable(path)
     try:
         result = future.result(timeout=inline_wait(started))
     except concurrent.futures.TimeoutError:
-        if owner:
-            token = deferred.track_pending(owner)
-            future.add_done_callback(lambda f: _post_deferred(owner, abs_path, f, carry, token))
+        if not owner:  # no later delivery channel
+            return deferred.unavailable(path)
+        token = deferred.track_pending(owner, abs_path, timeout=getattr(future, "lsp_settlement_timeout", 5.0))
+        future.add_done_callback(lambda f: _post_deferred(owner, abs_path, f, carry, token, pre_content))
         return ""
     except Exception:
         logger.debug("LSP edit check failed for %s", path, exc_info=True)
+        result = None
+    if result is None:
         deferred.restore(owner, abs_path, carry)
-        return ""
+        return deferred.unavailable(path)
     if result.superseded:
         return ""
     if result.diagnostics is None:
         deferred.restore(owner, abs_path, result.carry)
-        return ""
-    return _format_lsp_block(path, result.diagnostics, "LSP diagnostics introduced by this edit:\n")
+        return deferred.unavailable(path)
+    text = _format_lsp_block(path, result.diagnostics, "LSP diagnostics introduced by this edit:\n")
+    if getattr(result, "incomplete", False):
+        text += "\n" + deferred.unavailable(path)
+    return text
 
 
 def _format_lsp_block(path: str, diagnostics, header: str) -> str:
@@ -116,40 +122,46 @@ def _format_lsp_block(path: str, diagnostics, header: str) -> str:
         from agent.lsp.reporter import report_for_file, truncate
         block = report_for_file(path, diagnostics)
         return truncate(header + block) if block else ""
-    except Exception:
+    except Exception:  # LSP never breaks a write
         logger.debug("formatting LSP diagnostics for %s failed", path, exc_info=True)
-        return ""
+        return f"LSP diagnostics unavailable for {path}: formatting failed. The edit is NOT verified clean."
 
 
-def _post_deferred(owner: str, abs_path: str, future, carry, token) -> None:
+def _post_deferred(owner: str, abs_path: str, future, carry, token, baseline_text=None) -> None:
     """Done-callback (LSP loop thread): queue a late verdict for the session that made the edit, then
     release a turn end waiting on it (``agent.lsp.deferred.settle_for_agent``)."""
     try:
-        _queue_late_verdict(owner, abs_path, future, carry)
+        _queue_late_verdict(owner, abs_path, future, carry, baseline_text)
     finally:
         deferred.settled(owner, token)
 
 
-def _queue_late_verdict(owner: str, abs_path: str, future, carry) -> None:
+def _queue_late_verdict(owner: str, abs_path: str, future, carry, baseline_text=None) -> None:
     """A superseded check posts nothing: the newer check owns its verdict AND the notes it carried.
     No verdict hands back only what the check still holds (``result.carry``), never the caller's copy."""
+    baseline_text = carry[0].baseline_text if carry else baseline_text
     try:
         result = None if future.cancelled() else future.result()
     except Exception:
         logger.debug("deferred LSP edit check failed for %s", abs_path, exc_info=True)
-        deferred.restore(owner, abs_path, carry)
-        return
+        result = None
     if result is None:
         deferred.restore(owner, abs_path, carry)
+        deferred.post(owner, abs_path, deferred.unavailable(abs_path), baseline_text,
+                      baseline_authoritative=False)
         return
     if result.superseded:
         return
     if result.diagnostics is None:
         deferred.restore(owner, abs_path, result.carry)
+        deferred.post(owner, abs_path, deferred.unavailable(abs_path), result.baseline_text,
+                      baseline_authoritative=False)
         return
     text = _format_lsp_block(abs_path, result.diagnostics, (
         f"LSP diagnostics introduced by your earlier edit of {abs_path} "
         "(the language server answered after that tool result returned):\n"))
+    if getattr(result, "incomplete", False):
+        text += "\n" + deferred.unavailable(abs_path)
     if text:
         deferred.post(owner, abs_path, text, result.baseline_text)
 
