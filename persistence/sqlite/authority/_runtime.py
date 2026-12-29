@@ -204,6 +204,13 @@ def settle_steer_transfers(conn, *, epoch: int, generation: int, transfers: Stee
     (``transfers[id]`` when it is a state, else ``unknown``) by admission id; an undelivered one is
     queued again."""
     for admission_id, delivered in (transfers or {}).items():
+        if callable(delivered):
+            delivered = 'cancelled' if delivered() else False
+        if delivered == 'cancelled':
+            # A messaging Stop fenced this unread correction while it belonged to the claim.
+            if _requeue_transfer(conn, admission_id=admission_id, epoch=epoch, generation=generation):
+                conn.execute(_CANCEL_QUEUED, (admission_id,))
+            continue
         if not delivered:
             _requeue_transfer(conn, admission_id=admission_id, epoch=epoch, generation=generation)
             continue

@@ -60,7 +60,8 @@ AdmissionId = NewType("AdmissionId", str)
 
 # False returns an unread correction to the queue. True is a legacy delivery without finer evidence.
 SteerEvidence = Literal["consumed", "needs_confirmation", "unknown"]
-SteerTransfers = Mapping[str, bool | SteerEvidence]
+# Like AdmissionGate, a native unread ticket checks owner memory inside each write attempt.
+SteerTransfers = Mapping[str, bool | SteerEvidence | Literal["cancelled"] | Callable[[], bool]]
 
 
 class AdmissionIntent(StrEnum):
@@ -459,8 +460,9 @@ class AdmissionRepository(Protocol):
         """Live rows matching every given filter, in ``seq`` order; ``include_retired`` appends the API tombstones carrying ``request_id`` that match the other filters."""
         ...
 
-    def list(self, *, session_id: str, pending_only: bool = True) -> builtins.list[AdmissionRecord]:
-        """The session's rows in ``seq`` order; pending is ``queued``, ``started`` or ``unknown``."""
+    def list(self, *, session_id: str, pending_only: bool = True, after_writes: bool = False) -> builtins.list[AdmissionRecord]:
+        """Rows in ``seq`` order; pending is ``queued``, ``started`` or ``unknown``.
+        ``after_writes`` waits for the current writer before taking the snapshot."""
         ...
 
     def get(self, *, admission_id: str) -> AdmissionRecord | None:

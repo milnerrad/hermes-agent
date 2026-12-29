@@ -33,7 +33,7 @@ busy_acceptance = ContextVar('busy_acceptance', default=None)
 # Set beside it by a caller that must also know when the row is durably committed (a busy burst's
 # commit task, which command barriers and /restart wait on): ``busy_acceptance`` may already resolve
 # once the input's FIFO position is fixed behind an earlier input of its chat still capturing.
-busy_commit = ContextVar('busy_commit', default=None)
+busy_commit: ContextVar[asyncio.Future | None] = ContextVar('busy_commit', default=None)
 # ``_validate_native`` clauses about the message's own content, safe to name to the sender's chat.
 _CONTENT_CLAUSES = frozenset({
     'text', 'auto_skill', 'channel_prompt', 'channel_context', 'reply_expected',
@@ -49,16 +49,21 @@ ALREADY_ADMITTED_REPLY = ('⚠️ Hermes already received a different message un
                           'version was not saved. Send it again as a new message to continue.')
 
 
-async def admit_message(authority, event):
+async def admit_message(authority, event, *, continuation=None):
     from gateway.session_authority import messaging_admission
     accepted, committed = busy_acceptance.get(), busy_commit.get()
     busy_acceptance.set(None)  # the drain task this schedules must not inherit the busy caller's future
     busy_commit.set(None)
     ingress = messaging_admission.set(True if accepted is None else accepted)
     try:
-        receipt = await authority.admit_native(event)
+        if continuation is None:
+            receipt = await authority.admit_native(event)
+        else:
+            receipt = await authority.admit_native(event, continuation=continuation)
         if committed is not None and not committed.done():
             committed.set_result(None)  # the row is durable (any status): a barrier may go on
+        if continuation is not None:
+            await continuation.acknowledge()
     except AuthorityRefusal as exc:
         if exc.reason == 'stale_generation' and exc.field == 'route':
             return None  # a later /stop or /new of the chat fenced it, as main cancels a queued row

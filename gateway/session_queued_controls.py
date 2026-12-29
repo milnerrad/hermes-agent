@@ -147,7 +147,15 @@ def steer_transfers(authority, session_id, generation) -> SteerTransfers | None:
             # The withdrawal dropped the agent's copy: a retried or fenced settlement after a rolled-back
             # write reads this one, never a bare True (``unknown``). ``publish_transfers`` drops the entry.
             entry[1][admission_id] = reached
-        transfers[admission_id] = entry[1][admission_id] or False
+        fence = getattr(authority, 'native_transfer_fences', {}).get(admission_id)
+        # A Stop can land after withdrawal but before the settlement writer runs. Only
+        # unread native tickets need the route check; freeze the ticket, not the result.
+        value = entry[1][admission_id]
+        if not value and fence is not None:
+            def stopped(fence=fence):
+                return authority.route_epoch(fence[0]) != fence[1]
+            value = stopped
+        transfers[admission_id] = value
     return transfers
 
 
@@ -163,6 +171,7 @@ def _unregister(authority, session_id, generation, admission_id):
     entry = authority.steer_transfers.get(session_id)
     if entry is not None and entry[0] == generation and entry[1].get(admission_id) is False:
         del entry[1][admission_id]
+        getattr(authority, 'native_transfer_fences', {}).pop(admission_id, None)
 
 
 def _receiving_agent(authority, session_id, generation):
@@ -270,7 +279,7 @@ async def steer_queued(connection, ref, params):
 
 
 async def transfer_to_running(authority, ref, admission_id, text, *, generation=None, connection=None,
-                              yield_goal=False, interrupted_at=None):
+                              yield_goal=False, interrupted_at=None, continuation=None):
     """Hand the queued admission *admission_id* (its *text*) to the session's running claim (only
     claim *generation* when given) -> the committed row. Refused (``session_idle``,
     ``steer_unavailable``, ``admission_started``) with the row left in its queue place; the caller
@@ -289,6 +298,8 @@ async def transfer_to_running(authority, ref, admission_id, text, *, generation=
             raise AuthorityRefusal('steer_unavailable', field='admission_id',
                                    detail='the running turn has no agent to take a steer yet')
         _register(authority, session_id, generation, admission_id)
+        if continuation is not None:
+            authority.native_transfer_fences[admission_id] = (continuation.key, continuation.epoch)
     from gateway.session_runtime_workers import tracked_write
     admissions = authority_persistence(authority).admissions
     try:
@@ -302,13 +313,36 @@ async def transfer_to_running(authority, ref, admission_id, text, *, generation=
             _unregister(authority, session_id, generation, admission_id)
         raise
     if fresh:
-        with live.event_stream.lock:
-            delivered, fresh = _deliver_and_notify(authority, ref, generation, agent, admission_id, text,
-                                                   connection, yield_goal)
+        if continuation is not None:
+            # A native correction must redirect this particular turn, not fall back to an
+            # unticketed steer on another one. Keep publication atomic with the settlement read.
+            allowed = await continuation.ready()
+            with live.event_stream.lock:
+                entry = authority.steer_transfers.get(session_id)
+                delivered = bool(allowed and entry and entry[0] == generation and admission_id in entry[1]
+                                 and _receiving_agent(authority, session_id, generation) is agent
+                                 and continuation.deliver(agent, text, admission_id))
+                if delivered:
+                    entry[1][admission_id] = True
+            if delivered:
+                continuation.anchor()
+        else:
+            with live.event_stream.lock:
+                delivered, fresh = _deliver_and_notify(authority, ref, generation, agent, admission_id, text,
+                                                       connection, yield_goal)
         if not delivered:
             # The claim ended first: the text reached nobody, so the admission is queued again.
-            await tracked_write(authority, partial(admissions.revert_steer, epoch=authority.epoch,
-                                                   admission_id=admission_id, generation=generation))
+            revert = partial(admissions.revert_steer, epoch=authority.epoch,
+                             admission_id=admission_id, generation=generation)
+            if continuation is None:
+                await tracked_write(authority, revert)
+            else:
+                # Serialize with the messaging Stop's post-fence queue snapshot. If Stop came
+                # first, settlement must cancel the still-bound ticket rather than resurrect it.
+                async def not_stopped():
+                    return authority.route_epoch(continuation.key) == continuation.epoch
+                if await tracked_write(authority, revert, ordered=True, before=not_stopped) is None:
+                    raise AuthorityRefusal('steer_unavailable', field='admission_id')
             with live.event_stream.lock:
                 _unregister(authority, session_id, generation, admission_id)
             authority._publish_pending(ref)
@@ -316,7 +350,7 @@ async def transfer_to_running(authority, ref, admission_id, text, *, generation=
             raise AuthorityRefusal('steer_unavailable', field='admission_id',
                                    detail='the running turn ended before the steer reached it')
         authority._publish_pending(ref)  # the card leaves the queue: its text is in the running turn
-        if fresh:
+        if fresh and continuation is None:
             await pause_interrupted_goal(authority, ref, interrupted_at)
     return committed
 
@@ -331,8 +365,10 @@ def publish_transfers(authority, ref, generation):
     with live.event_stream.lock:
         authority.steer_transfers.pop(ref.session_id, None)
     for admission_id in entry[1]:
+        native = getattr(authority, 'native_transfer_fences', {}).pop(admission_id, None)
         row = authority_persistence(authority).admissions.get(admission_id=admission_id)
-        if row is not None and row.status == 'terminal' and row.outcome in ('steered', 'interrupted'):
+        if row is not None and row.status == 'terminal' and (
+                row.outcome in ('steered', 'interrupted') or (native and row.outcome == 'cancelled')):
             authority._settle_cancelled(ref, admission_id,
                                         outcome='steered' if row.outcome == 'steered' else 'cancelled')
     authority._publish_pending(ref)  # an undelivered transfer is queued again

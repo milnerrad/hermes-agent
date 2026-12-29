@@ -216,9 +216,13 @@ class SQLiteAdmissionRepository:
                                           admission_id=admission_id, principal_id=principal_id, session_id=session_id)
         return [_record(row) for row in rows]
 
-    def list(self, *, session_id: str, pending_only: bool = True) -> builtins.list[AdmissionRecord]:
+    def list(self, *, session_id: str, pending_only: bool = True, after_writes: bool = False) -> builtins.list[AdmissionRecord]:
         with refused():
-            rows = store.list_session_admissions(self._store.holder(), session_id=session_id, pending_only=pending_only)
+            holder = self._store.holder()
+            if after_writes:
+                # A WAL reader alone could miss an in-flight settlement's requeue.
+                holder._execute_write(lambda _conn: None)
+            rows = store.list_session_admissions(holder, session_id=session_id, pending_only=pending_only)
         return [_record(row) for row in rows]
 
     def get(self, *, admission_id: str) -> AdmissionRecord | None:

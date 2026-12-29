@@ -724,17 +724,24 @@ class GatewayInboundMixin(
             # its read order before we decide whether this command cancels it.
             if (ordered := getattr(authority, '_ordered_writes', None)) is None:
                 ordered = authority._ordered_writes = asyncio.Lock()
-            async with ordered:
-                rows = await asyncio.to_thread(store.admissions.list, session_id=sid)
-        from gateway.session_automation import goal_wake_round
-        for row in [] if paused else rows:
-            if row.status == 'queued' and (row.principal_id.startswith('messaging:') or (
-                    row.principal_id == 'automation:' + _quick_key and goal_wake_round(row.request_id)[0])):
-                if arrival is not None and authority.queued_after_relay_command(row.admission_id, arrival):
-                    continue
-                # Claimed meanwhile (stale_generation): it runs as main's post-claim race does.
-                with suppress(AuthorityRefusal):
-                    await authority.cancel_queued(actor, ref, row.admission_id)
+            from contextlib import nullcontext
+            # Settlement is not an ordered admission. If its writer already checked the
+            # old epoch, wait for its requeue and keep the drain from claiming it until
+            # cancellation. A later writer sees the fence inside its own transaction.
+            native = any(route == _quick_key for route, _ in getattr(authority, 'native_transfer_fences', {}).values())
+            async with authority.sessions[sid].claim_gate if native else nullcontext():
+                async with ordered:
+                    options = {'after_writes': True} if native else {}
+                    rows = await asyncio.to_thread(store.admissions.list, session_id=sid, **options)
+                from gateway.session_automation import goal_wake_round
+                for row in rows:
+                    if row.status == 'queued' and (row.principal_id.startswith('messaging:') or (
+                            row.principal_id == 'automation:' + _quick_key and goal_wake_round(row.request_id)[0])):
+                        if arrival is not None and authority.queued_after_relay_command(row.admission_id, arrival):
+                            continue
+                        # Ordinary queued input may already have been claimed.
+                        with suppress(AuthorityRefusal):
+                            await authority.cancel_queued(actor, ref, row.admission_id)
         handle = authority._handle(ref)
         if handle.execution_state == 'running':
             # Settled meanwhile (stale_generation): there is no claimed turn left to stop.
@@ -1350,9 +1357,14 @@ class GatewayInboundMixin(
         # A bare "yes"/"no" to a blocking dangerous-command approval answers it (#46866):
         # never an interrupt (read as deny) nor a queued turn (auto-deny deadlock).
         # A turn a slash command produced (``/queue yes``) is never live typing.
-        if busy and (await self._route_plaintext_approval_while_busy(event, _quick_key)
-                     or await self._hm_busy_preempt(event, source, _quick_key)):
-            return True, None
+        continuation = None
+        if busy:
+            if await self._route_plaintext_approval_while_busy(event, _quick_key):
+                return True, None
+            from gateway.continuation_redirect import target_for
+            continuation = target_for(self, event, _quick_key)
+            if continuation is None and await self._hm_busy_preempt(event, source, _quick_key):
+                return True, None
         _consumed, _consumer_reply = await self._hm_post_admission_consume(event, source, _quick_key)
         if _consumed:
             return True, _consumer_reply
@@ -1369,6 +1381,8 @@ class GatewayInboundMixin(
             return True, None  # held at /new, flushed during confirmation, fenced before admission
         note_busy_admitting(event)
         notice = pending_setup_busy_notice(self, _quick_key, source) if busy else None
+        if continuation is not None:
+            return True, await admit_message(authority, event, continuation=continuation)
         if notice is None:
             return True, await admit_message(authority, event)
         # Enter admission on this task without yielding to the transport: _route_turn

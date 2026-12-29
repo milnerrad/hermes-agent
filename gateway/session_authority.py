@@ -243,6 +243,8 @@ class SessionAuthority:
         # session -> (generation, {admission_id: delivered}): queued admissions prompt.steer_queued handed
         # to that running claim (gateway/session_queued_controls.py); its settlement decides each one.
         self.steer_transfers = {}
+        # Only a native messaging Stop cancels its unread corrections; viewer transfers still requeue.
+        self.native_transfer_fences = {}
         self.launch_sources = {}  # session -> its frozen launch source (session_queued_controls)
         # Closed local conversations ``session_retirement`` let go (a restored one may linger here until
         # it is deleted or retired again): their source and frozen policy stay on the local adapter.
@@ -812,14 +814,14 @@ class SessionAuthority:
         from gateway.session_automation import admit_automation
         return await admit_automation(self, adapter, event, identity, replaces, fold, replay=replay, coalesce=coalesce)
 
-    async def admit_native(self, event, *, after_prepare=None):
+    async def admit_native(self, event, *, after_prepare=None, continuation=None):
         """Await current connector policy, then commit before ACK or scheduling execution."""
         from gateway.session_ingress_media import abandon_capture, capture_lease
         cancel_turn_warmup(self.runner)
         async with self._route_turn(event) as fence:
             with capture_lease(self) as scope:  # captured bytes are held until commit or refusal
                 try:
-                    return await self._admit_native(event, fence, after_prepare)
+                    return await self._admit_native(event, fence, after_prepare, continuation)
                 except BaseException:
                     # Before the shielded write starts, no row can own these bytes. A cancelled copy
                     # arranges its own completion cleanup in prepare_native; other failures clean here.
@@ -876,7 +878,7 @@ class SessionAuthority:
         stop = next(route_order) if arrival is None else arrival
         self._route_epochs[route] = (epoch + 1, max(cutoff, stop))
 
-    async def _admit_native(self, event, fence=None, after_prepare=None):
+    async def _admit_native(self, event, fence=None, after_prepare=None, continuation=None):
         import json
         from gateway.session_envelope import prepare_native, restore_native_source
         self._require_admission_open()
@@ -900,7 +902,11 @@ class SessionAuthority:
         from gateway import session_retry_admission
         rewrite = session_retry_admission.take(event, authority_persistence(self))
 
+        created = False
+
         def admitted(row):
+            nonlocal created
+            created = row.pop('_created', False)
             committed[0] = SessionRef(self.profile_id, row.get('target_session_id') or ref.session_id)
             if rewrite is not None and rewrite.applied:
                 rewrite.on_commit()
@@ -917,12 +923,16 @@ class SessionAuthority:
                 self._wake_full_fifo(SessionRef(self.profile_id, sid))
         raw = getattr(event, 'raw_message', None)
         opted = callable(getattr(type(self.runner._adapter_for_source(source)), 'claim_admission_turn', None))
-        return await tracked_write(self, partial(
+        receipt = await tracked_write(self, partial(
             self._admit_native_write, principal_id='messaging:' + identity, session_id=ref.session_id,
             request_id=request_id, payload=payload, fence=fence, rewrite=rewrite,
             raw=raw, owner_raw=raw if opted else None, relay_arrival=getattr(event, '_relay_arrival', None)),
             then=admitted, ordered=True, after=lambda _receipt: self._schedule_admitted(committed[0]),
             refused=refused)
+        # Still in route order, after media capture and commit. A redelivery never gets a second offer.
+        if created and continuation is not None and receipt.status == 'queued':
+            await continuation.offer(self, receipt)
+        return receipt
 
     def _admit_native_write(self, *, principal_id, session_id, request_id, payload, fence=None, rewrite=None,
                             raw=None, owner_raw=None, relay_arrival=None):
@@ -954,7 +964,7 @@ class SessionAuthority:
                             self.admission_raw[row.admission_id] = owner_raw
                         if relay_arrival is not None:
                             self._queued_relay_arrivals[row.admission_id] = relay_arrival
-            return admission_row(row)
+            return {**admission_row(row), '_created': created}
         except Exception:
             # A refused admission owns nothing it captured (unless another admission holds the same bytes).
             drop_capture_lease()

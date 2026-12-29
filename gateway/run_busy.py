@@ -1166,6 +1166,9 @@ class GatewayBusySessionMixin:
         if not self._try_agent_verb(running_agent, image_verb if images else "redirect", text,
                                     session_key, event=None if images else event):
             return False
+        return self._anchor_redirect(running_agent, session_key, event)
+
+    def _anchor_redirect(self, running_agent, session_key, event):
         turn = self._fold_into_running_turn(running_agent, session_key, event)
         if turn is None:
             return True  # a newer turn already owns the slot; never re-anchor it
