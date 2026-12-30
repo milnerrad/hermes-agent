@@ -408,8 +408,33 @@ class TestUnifiedCronjobTool:
 
 
 # =========================================================================
-# Agent-facing surface: per-job model pins are user-owned
+# Agent-facing surface: scheduling authority and user-owned model pins
 # =========================================================================
+
+
+def test_authorized_actions_are_visible_before_and_after_tool_discovery():
+    from tools.registry import registry
+    from tools.tool_search_catalog import build_catalog_listing_with_form
+
+    schema = registry.get_schema("cronjob_manage")
+    listing, form = build_catalog_listing_with_form([{"type": "function", "function": schema}])
+    assert form == "full" and "user-authorized actions" in listing
+    description = schema["description"]
+    assert "never sends, buys or submits" not in description
+    assert "booking" in description and "explicitly authorized by the user" in description
+    assert "respect existing approval requirements" in description
+    assert "Do not substitute a reminder for a requested action" in description
+    assert "a declined one is their answer: never retry it" in description
+
+
+def test_proactive_jobs_remain_bounded_under_every_schedule_card_policy():
+    from agent import prompt_builder as prompts
+
+    for text in (prompts.CRON_PROACTIVE_GUIDANCE, prompts.CRON_PROACTIVE_GUIDANCE_GRANTED,
+                 prompts.CRON_PROACTIVE_GUIDANCE_NO_CARDS):
+        assert "Without explicit authorization for an action" in text
+        assert "limit proactive jobs to reminders, drafts and read-only checks" in text
+        assert "First list existing jobs" in text
 
 
 class TestAgentCannotSetModelPin:

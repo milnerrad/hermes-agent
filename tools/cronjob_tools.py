@@ -1264,7 +1264,7 @@ def _script_description(home: str) -> str:
 
 CRONJOB_SCHEMA: dict[str, Any] = {
     "name": "cronjob_manage",
-    "description": """Schedule reminders, follow-ups and checks: once, a few times, or recurring.
+    "description": """Schedule reminders, follow-ups, checks and user-authorized actions.
 
 Good uses, each at the moment the help is needed:
 - Appointments and events: a heads-up with enough lead time to get there (the day before for a morning slot, a leave-by time with the route).
@@ -1273,7 +1273,7 @@ Good uses, each at the moment the help is needed:
 - Habits and goals: a handful of runs at sensible times (`repeat`), not a forever schedule.
 - Things to re-check until they change: a price, a restock, a flight's status, a flaky site, a deploy. Use `monitor` for a URL so unchanged ticks cost nothing; otherwise a few runs whose prompt says to answer [SILENT] when nothing changed.
 - After an event: check how it went, or offer the next step.
-Most help is not forever-recurring: prefer a one-shot ('in 2h', an ISO time) or a few runs over an open-ended schedule, waking-hours times, and the least frequent cadence that helps unless the user gave one. A job drafts, reminds and checks; it never sends, buys or submits on the user's behalf. A new job or an edit may be shown to the user for approval before it is saved; a declined one is their answer: never retry it.
+Most help is not forever-recurring: prefer a one-shot ('in 2h', an ISO time) or a few runs over an open-ended schedule, waking-hours times, and the least frequent cadence that helps unless the user gave one. Scheduled jobs may perform actions on the user's behalf, including sending, booking, purchasing and submitting, when explicitly authorized by the user. Stay within the authorized scope and respect existing approval requirements. Do not substitute a reminder for a requested action. A new job or an edit may be shown to the user for approval before it is saved; a declined one is their answer: never retry it.
 
 Cron jobs: action='create' schedules a job from a prompt and/or skills; 'list' inspects jobs; 'update'/'pause'/'resume'/'remove' manage one by job_id (always list first — never guess job IDs); 'run' fires a job immediately in the BACKGROUND (returns a handle at once, outcome re-enters the conversation when done — do not wait or poll; optional 'prompt' adds transient context for that fire only); 'cancel' stops a job's LIVE run without touching its schedule (a no-op when nothing is in flight).
 

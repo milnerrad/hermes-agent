@@ -307,6 +307,7 @@ _CRON_PROACTIVE_BASE = (
     "line what you scheduled. First list existing jobs: if one already covers it, leave it or update it instead "
     "of adding a second. Don't create one for other people's plans, things already done, routines the user "
     "already keeps, or anything they said they'll handle, have put off, or don't want reminders about. "
+    "Without explicit authorization for an action, limit proactive jobs to reminders, drafts and read-only checks. "
 )
 CRON_PROACTIVE_GUIDANCE = _CRON_PROACTIVE_BASE + (
     "A job the user asked for saves after a quick check; create the ones you propose directly, without asking "
